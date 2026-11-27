@@ -84,39 +84,22 @@ async function submitTaskForReview(req, res) {
         });
       }
 
-      // 2. Check & close active TimeLog if present
-      const logReq = new sql.Request(transaction);
-      logReq.input('TaskId', sql.BigInt, taskId);
-      logReq.input('UserId', sql.BigInt, authUserId);
+      // 2. Check & close active TimeLog for the submitting artist on this task
+      const closeLogReq = new sql.Request(transaction);
+      closeLogReq.input('TaskId', sql.BigInt, taskId);
+      closeLogReq.input('UserId', sql.BigInt, authUserId);
 
-      const activeLogRes = await logReq.query(`
-        SELECT TOP 1 TimeLogID, StartTime
-        FROM TimeLog WITH (UPDLOCK, HOLDLOCK)
-        WHERE TaskID = @TaskId AND UserID = @UserId AND EndTime IS NULL
-        ORDER BY TimeLogID DESC
+      await closeLogReq.query(`
+        DECLARE @Now DATETIME2 = GETDATE();
+        UPDATE TimeLog
+        SET EndTime = @Now,
+            HoursWorked = CASE
+              WHEN DATEDIFF(SECOND, StartTime, @Now) <= 0 THEN 0.00
+              WHEN CAST(DATEDIFF(SECOND, StartTime, @Now) AS DECIMAL(10,2)) / 3600.00 < 0.01 THEN 0.01
+              ELSE ROUND(CAST(DATEDIFF(SECOND, StartTime, @Now) AS DECIMAL(10,2)) / 3600.00, 2)
+            END
+        WHERE TaskID = @TaskId AND UserID = @UserId AND EndTime IS NULL;
       `);
-
-      if (activeLogRes.recordset && activeLogRes.recordset.length > 0) {
-        const activeLog = activeLogRes.recordset[0];
-        const closeReq = new sql.Request(transaction);
-        closeReq.input('TimeLogId', sql.BigInt, activeLog.TimeLogID);
-
-        await closeReq.query(`
-          DECLARE @Now DATETIME2 = GETDATE();
-          DECLARE @Start DATETIME2;
-          SELECT @Start = StartTime FROM TimeLog WHERE TimeLogID = @TimeLogId;
-
-          DECLARE @Seconds INT = DATEDIFF(SECOND, @Start, @Now);
-          DECLARE @Hours DECIMAL(10,2) = CASE
-            WHEN @Seconds <= 0 THEN 0.01
-            ELSE ROUND(CAST(@Seconds AS DECIMAL(10,2)) / 3600.0, 2)
-          END;
-
-          UPDATE TimeLog
-          SET EndTime = @Now, HoursWorked = @Hours
-          WHERE TimeLogID = @TimeLogId;
-        `);
-      }
 
       // 3. Create TaskReview row ('Submitted')
       const reviewReq = new sql.Request(transaction);
@@ -223,10 +206,19 @@ async function getReviewQueue(req, res) {
       ORDER BY tr.ReviewDate DESC, ta.AssignmentID DESC
     `);
 
+    const tasks = result.recordset || [];
+    const isArtistOrQC = req.user?.roleName === 'Artist' || req.user?.roleName === 'QC Artist';
+    if (isArtistOrQC) {
+      tasks.forEach(t => {
+        t.estimatedHours = null;
+        t.estimatedBid = null;
+      });
+    }
+
     return res.status(200).json({
       success: true,
-      count: result.recordset.length,
-      tasks: result.recordset
+      count: tasks.length,
+      tasks
     });
   } catch (err) {
     console.error('[getReviewQueue] Error:', err);
@@ -365,6 +357,22 @@ async function approveReview(req, res) {
         WHERE AssignmentID = @AssignmentId
       `);
 
+      // Auto-close active TimeLog for this approved artist assignment
+      const closeAssigneeLogReq = new sql.Request(transaction);
+      closeAssigneeLogReq.input('TaskId', sql.BigInt, assignment.TaskID);
+      closeAssigneeLogReq.input('UserId', sql.BigInt, assignment.UserID);
+      await closeAssigneeLogReq.query(`
+        DECLARE @Now DATETIME2 = GETDATE();
+        UPDATE TimeLog
+        SET EndTime = @Now,
+            HoursWorked = CASE
+              WHEN DATEDIFF(SECOND, StartTime, @Now) <= 0 THEN 0.00
+              WHEN CAST(DATEDIFF(SECOND, StartTime, @Now) AS DECIMAL(10,2)) / 3600.00 < 0.01 THEN 0.01
+              ELSE ROUND(CAST(DATEDIFF(SECOND, StartTime, @Now) AS DECIMAL(10,2)) / 3600.00, 2)
+            END
+        WHERE TaskID = @TaskId AND UserID = @UserId AND EndTime IS NULL;
+      `);
+
       // 3. Try to update a pending TaskReview row
       const updateRevReq = new sql.Request(transaction);
       updateRevReq.input('TaskId', sql.BigInt, assignment.TaskID);
@@ -398,6 +406,21 @@ async function approveReview(req, res) {
           UPDATE TaskMaster
           SET StatusID = 4
           WHERE TaskID = @TaskId
+        `);
+
+        // Close any remaining open TimeLogs on this task as the entire task is now Completed
+        const closeAllTaskLogsReq = new sql.Request(transaction);
+        closeAllTaskLogsReq.input('TaskId', sql.BigInt, assignment.TaskID);
+        await closeAllTaskLogsReq.query(`
+          DECLARE @Now DATETIME2 = GETDATE();
+          UPDATE TimeLog
+          SET EndTime = @Now,
+              HoursWorked = CASE
+                WHEN DATEDIFF(SECOND, StartTime, @Now) <= 0 THEN 0.00
+                WHEN CAST(DATEDIFF(SECOND, StartTime, @Now) AS DECIMAL(10,2)) / 3600.00 < 0.01 THEN 0.01
+                ELSE ROUND(CAST(DATEDIFF(SECOND, StartTime, @Now) AS DECIMAL(10,2)) / 3600.00, 2)
+              END
+          WHERE TaskID = @TaskId AND EndTime IS NULL;
         `);
       }
 

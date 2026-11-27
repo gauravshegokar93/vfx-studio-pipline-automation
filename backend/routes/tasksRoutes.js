@@ -51,6 +51,11 @@ function securedProduction(handler) {
   return authMiddleware(['Super Admin', 'Production Head', 'Team Lead'], handler);
 }
 
+function shouldMaskEstimatedBid(reqUser) {
+  const roleName = reqUser?.roleName;
+  return roleName === 'Artist' || roleName === 'QC Artist';
+}
+
 // 1. GET /api/tasks - List all active tasks from TaskMaster
 async function listTasks(req, res) {
   try {
@@ -210,7 +215,14 @@ async function listTasks(req, res) {
     `;
 
     const result = await request.query(query);
-    return res.json({ success: true, items: result.recordset || [] });
+    const items = result.recordset || [];
+    if (shouldMaskEstimatedBid(req.user)) {
+      items.forEach(t => {
+        t.estimatedHours = null;
+        t.estimatedBid = null;
+      });
+    }
+    return res.json({ success: true, items });
   } catch (err) {
     console.error('[listTasks] Error:', err);
     return res.status(500).json({ success: false, message: 'Failed to fetch tasks', error: err.message });
@@ -368,7 +380,14 @@ async function getDepartmentQueue(req, res) {
     `;
 
     const result = await request.query(query);
-    return res.json({ success: true, items: result.recordset || [] });
+    const items = result.recordset || [];
+    if (shouldMaskEstimatedBid(req.user)) {
+      items.forEach(t => {
+        t.estimatedHours = null;
+        t.estimatedBid = null;
+      });
+    }
+    return res.json({ success: true, items });
   } catch (err) {
     console.error('[getDepartmentQueue] Error:', err);
     return res.status(500).json({ success: false, message: 'Failed to fetch department queue tasks', error: err.message });
@@ -481,7 +500,14 @@ async function getArtistTasks(req, res) {
     `;
 
     const result = await request.query(query);
-    return res.json({ success: true, items: result.recordset || [] });
+    const items = result.recordset || [];
+    if (shouldMaskEstimatedBid(req.user)) {
+      items.forEach(t => {
+        t.estimatedHours = null;
+        t.estimatedBid = null;
+      });
+    }
+    return res.json({ success: true, items });
   } catch (err) {
     console.error('[getArtistTasks] Error:', err);
     return res.status(500).json({ success: false, message: 'Failed to fetch artist tasks', error: err.message });
@@ -595,7 +621,12 @@ async function getTaskById(req, res) {
     if (!result.recordset || result.recordset.length === 0) {
       return res.status(404).json({ success: false, message: 'Task not found' });
     }
-    return res.json({ success: true, item: result.recordset[0] });
+    const task = result.recordset[0];
+    if (shouldMaskEstimatedBid(req.user)) {
+      task.estimatedHours = null;
+      task.estimatedBid = null;
+    }
+    return res.json({ success: true, item: task });
   } catch (err) {
     console.error('[getTaskById] Error:', err);
     return res.status(500).json({ success: false, message: 'Failed to fetch task', error: err.message });
@@ -764,7 +795,14 @@ async function getTaskTimeline(req, res) {
     `;
 
     const result = await request.query(query);
-    return res.json({ success: true, items: result.recordset || [] });
+    const items = result.recordset || [];
+    if (shouldMaskEstimatedBid(req.user)) {
+      items.forEach(t => {
+        t.estimatedHours = null;
+        t.estimatedBid = null;
+      });
+    }
+    return res.json({ success: true, items });
   } catch (err) {
     console.error('[getTaskTimeline] Error:', err);
     return res.status(500).json({ success: false, message: 'Failed to fetch timeline', error: err.message });

@@ -20,6 +20,16 @@ const upload = multer({
     }
 });
 
+// Explicit roles authorized to edit Bid Sheet rows
+const BID_SHEET_EDIT_ROLES = [
+    'Super Admin',
+    'Admin',
+    'Production Head',
+    'Project Manager',
+    'Team Lead',
+    'Lead'
+];
+
 // Import endpoints
 router.post('/upload', authMiddleware(), upload.single('file'), importController.uploadExcel);
 router.get('/batches', authMiddleware(), importController.getBatches);
@@ -27,7 +37,7 @@ router.get('/batches/:batchId', authMiddleware(), importController.getBatchDetai
 router.get('/batches/:batchId/summary', authMiddleware(), importController.getBatchSummary);
 router.get('/batches/:batchId/rows', authMiddleware(), importController.getBatchRows);
 
-router.put('/rows/:rowId', authMiddleware(), importController.updateRow);
+router.put('/rows/:rowId', authMiddleware(BID_SHEET_EDIT_ROLES), importController.updateRow);
 router.post('/batches/:batchId/revalidate', authMiddleware(), importController.revalidateBatch);
 router.post('/batches/:batchId/approve', authMiddleware(), importController.approveBatch);
 router.post('/batches/:batchId/create-tasks', authMiddleware(), importController.createBatchTasks);

@@ -66,7 +66,25 @@ exports.updateRow = async (req, res) => {
         res.json({ success: true, data: result });
     } catch (err) {
         console.error('[ImportController] updateRow Error:', err);
-        res.status(500).json({ success: false, message: err.message || 'Internal Server Error' });
+        const statusCode = err.statusCode || (
+            err.message && (
+                err.message.includes('validation failed') ||
+                err.message.includes('Cannot modify') ||
+                err.message.includes('Cannot reduce') ||
+                err.message.includes('conflict') ||
+                err.message.includes('does not exist') ||
+                err.message.includes('not exist') ||
+                err.message.includes('not found') ||
+                err.message.includes('Invalid') ||
+                err.message.includes('Duplicate') ||
+                err.message.includes('Ambiguous') ||
+                err.message.includes('Integrity violation')
+            ) ? 400 : 500
+        );
+        res.status(statusCode).json({
+            success: false,
+            message: err.message || (statusCode === 500 ? 'Internal Server Error' : 'Bad Request')
+        });
     }
 };
 

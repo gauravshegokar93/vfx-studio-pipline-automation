@@ -872,7 +872,7 @@ async function getAnalyticsReport({ projectId, stageId, artistId, dateRange, sta
   const tWhere = ['(t.IsActive = 1 OR t.IsActive IS NULL)', '(t.IsDeleted = 0 OR t.IsDeleted IS NULL)'];
   if (hasProjectFilter) tWhere.push('pm.ProjectId = @ProjectId');
   if (hasStageFilter) tWhere.push('t.WorkflowStageID = @StageId');
-  if (hasArtistFilter) tWhere.push('ta.UserID = @ArtistId');
+  if (hasArtistFilter) tWhere.push('EXISTS (SELECT 1 FROM TaskAssignment ta_filter WHERE ta_filter.TaskID = t.TaskID AND ta_filter.UserID = @ArtistId)');
   if (hasDateFilter) tWhere.push('t.CreatedDate >= @StartDate AND t.CreatedDate <= @EndDate');
   if (hasComplexityFilter) {
     tWhere.push(`(
@@ -915,7 +915,7 @@ async function getAnalyticsReport({ projectId, stageId, artistId, dateRange, sta
   const kpiRes = await kpiReq.query(`
     SELECT
       COUNT(DISTINCT t.TaskID) AS activeTasks,
-      SUM(CASE WHEN ta.AssignmentID IS NULL THEN 1 ELSE 0 END) AS unassignedTasks,
+      SUM(CASE WHEN ta.AssignmentCount IS NULL OR ta.AssignmentCount = 0 THEN 1 ELSE 0 END) AS unassignedTasks,
       SUM(CASE WHEN t.StatusID = 1 THEN 1 ELSE 0 END) AS assignedTasks,
       SUM(CASE WHEN t.StatusID = 2 THEN 1 ELSE 0 END) AS inProgressTasks,
       SUM(CASE WHEN t.StatusID = 3 THEN 1 ELSE 0 END) AS reviewTasks,
@@ -926,7 +926,14 @@ async function getAnalyticsReport({ projectId, stageId, artistId, dateRange, sta
       COALESCE(SUM(ta.TargetHours), 0) AS totalTargetHours,
       COALESCE(SUM(tl.actualWorkedHours), 0) AS totalActualHours
     FROM TaskMaster t
-    LEFT JOIN TaskAssignment ta ON t.TaskID = ta.TaskID
+    LEFT JOIN (
+      SELECT
+        TaskID,
+        SUM(TargetHours) AS TargetHours,
+        COUNT(AssignmentID) AS AssignmentCount
+      FROM TaskAssignment
+      GROUP BY TaskID
+    ) ta ON t.TaskID = ta.TaskID
     LEFT JOIN ShotMaster sm ON t.ShotID = sm.ShotId
     LEFT JOIN SequenceMaster seq ON sm.SequenceId = seq.SequenceId
     LEFT JOIN ReelMaster r ON seq.ReelId = r.ReelId
@@ -951,7 +958,7 @@ async function getAnalyticsReport({ projectId, stageId, artistId, dateRange, sta
       w.StageId AS stageId,
       w.StageName AS stageName,
       COUNT(t.TaskID) AS totalTasks,
-      SUM(CASE WHEN ta.AssignmentID IS NULL THEN 1 ELSE 0 END) AS unassigned,
+      SUM(CASE WHEN ta.AssignmentCount IS NULL OR ta.AssignmentCount = 0 THEN 1 ELSE 0 END) AS unassigned,
       SUM(CASE WHEN t.StatusID = 1 THEN 1 ELSE 0 END) AS assigned,
       SUM(CASE WHEN t.StatusID = 2 THEN 1 ELSE 0 END) AS inProgress,
       SUM(CASE WHEN t.StatusID = 3 THEN 1 ELSE 0 END) AS review,
@@ -959,7 +966,11 @@ async function getAnalyticsReport({ projectId, stageId, artistId, dateRange, sta
       SUM(CASE WHEN t.StatusID = 4 THEN 1 ELSE 0 END) AS completed
     FROM WorkflowStageMaster w
     LEFT JOIN TaskMaster t ON t.WorkflowStageID = w.StageId AND (t.IsActive = 1 OR t.IsActive IS NULL) AND (t.IsDeleted = 0 OR t.IsDeleted IS NULL)
-    LEFT JOIN TaskAssignment ta ON t.TaskID = ta.TaskID
+    LEFT JOIN (
+      SELECT TaskID, COUNT(AssignmentID) AS AssignmentCount
+      FROM TaskAssignment
+      GROUP BY TaskID
+    ) ta ON t.TaskID = ta.TaskID
     LEFT JOIN ShotMaster sm ON t.ShotID = sm.ShotId
     LEFT JOIN SequenceMaster seq ON sm.SequenceId = seq.SequenceId
     LEFT JOIN ReelMaster r ON seq.ReelId = r.ReelId
@@ -992,8 +1003,12 @@ async function getAnalyticsReport({ projectId, stageId, artistId, dateRange, sta
     LEFT JOIN TaskMaster t ON t.ShotID = sm.ShotId AND (t.IsActive = 1 OR t.IsActive IS NULL) AND (t.IsDeleted = 0 OR t.IsDeleted IS NULL)
       ${hasStageFilter ? 'AND t.WorkflowStageID = @StageId' : ''}
       ${hasDateFilter ? 'AND t.CreatedDate >= @StartDate AND t.CreatedDate <= @EndDate' : ''}
-    LEFT JOIN TaskAssignment ta ON t.TaskID = ta.TaskID
-      ${hasArtistFilter ? 'AND ta.UserID = @ArtistId' : ''}
+      ${hasArtistFilter ? 'AND EXISTS (SELECT 1 FROM TaskAssignment ta_f WHERE ta_f.TaskID = t.TaskID AND ta_f.UserID = @ArtistId)' : ''}
+    LEFT JOIN (
+      SELECT TaskID, SUM(TargetHours) AS TargetHours, COUNT(AssignmentID) AS AssignmentCount
+      FROM TaskAssignment
+      GROUP BY TaskID
+    ) ta ON t.TaskID = ta.TaskID
     LEFT JOIN (
       SELECT TaskID, SUM(
         CASE
@@ -1141,7 +1156,7 @@ async function getAnalyticsReport({ projectId, stageId, artistId, dateRange, sta
   const trendWhere = ['tl.WorkDate IS NOT NULL'];
   if (hasProjectFilter) trendWhere.push('pm.ProjectId = @ProjectId');
   if (hasStageFilter) trendWhere.push('t.WorkflowStageID = @StageId');
-  if (hasArtistFilter) trendWhere.push('(tl.UserID = @ArtistId OR ta.UserID = @ArtistId)');
+  if (hasArtistFilter) trendWhere.push('(tl.UserID = @ArtistId OR EXISTS (SELECT 1 FROM TaskAssignment ta_tr WHERE ta_tr.TaskID = t.TaskID AND ta_tr.UserID = @ArtistId))');
   if (hasDateFilter) trendWhere.push('tl.WorkDate >= @StartDate AND tl.WorkDate <= @EndDate');
   const trendWhereSql = `WHERE ${trendWhere.join(' AND ')}`;
 
@@ -1156,7 +1171,6 @@ async function getAnalyticsReport({ projectId, stageId, artistId, dateRange, sta
       ) / 8.0 AS actualWorkedBid
     FROM TimeLog tl
     INNER JOIN TaskMaster t ON tl.TaskID = t.TaskID AND (t.IsActive = 1 OR t.IsActive IS NULL) AND (t.IsDeleted = 0 OR t.IsDeleted IS NULL)
-    LEFT JOIN TaskAssignment ta ON t.TaskID = ta.TaskID
     LEFT JOIN ShotMaster sm ON t.ShotID = sm.ShotId
     LEFT JOIN SequenceMaster seq ON sm.SequenceId = seq.SequenceId
     LEFT JOIN ReelMaster rm ON seq.ReelId = rm.ReelId
@@ -1171,7 +1185,7 @@ async function getAnalyticsReport({ projectId, stageId, artistId, dateRange, sta
   const reviewWhere = ['1=1'];
   if (hasProjectFilter) reviewWhere.push('pm.ProjectId = @ProjectId');
   if (hasStageFilter) reviewWhere.push('t.WorkflowStageID = @StageId');
-  if (hasArtistFilter) reviewWhere.push('ta.UserID = @ArtistId');
+  if (hasArtistFilter) reviewWhere.push('EXISTS (SELECT 1 FROM TaskAssignment ta_rev WHERE ta_rev.TaskID = t.TaskID AND ta_rev.UserID = @ArtistId)');
   if (hasDateFilter) reviewWhere.push('tr.ReviewDate >= @StartDate AND tr.ReviewDate <= @EndDate');
 
   const reviewRes = await reviewReq.query(`
@@ -1181,7 +1195,6 @@ async function getAnalyticsReport({ projectId, stageId, artistId, dateRange, sta
       SUM(CASE WHEN tr.ReviewStatus = 'Rework' THEN 1 ELSE 0 END) AS reworkCount
     FROM TaskReview tr
     INNER JOIN TaskMaster t ON tr.TaskID = t.TaskID AND (t.IsActive = 1 OR t.IsActive IS NULL) AND (t.IsDeleted = 0 OR t.IsDeleted IS NULL)
-    LEFT JOIN TaskAssignment ta ON t.TaskID = ta.TaskID
     LEFT JOIN ShotMaster sm ON t.ShotID = sm.ShotId
     LEFT JOIN SequenceMaster seq ON sm.SequenceId = seq.SequenceId
     LEFT JOIN ReelMaster rm ON seq.ReelId = rm.ReelId
@@ -1200,7 +1213,7 @@ async function getAnalyticsReport({ projectId, stageId, artistId, dateRange, sta
   ];
   if (hasProjectFilter) overdueWhere.push('pm.ProjectId = @ProjectId');
   if (hasStageFilter) overdueWhere.push('t.WorkflowStageID = @StageId');
-  if (hasArtistFilter) overdueWhere.push('ta.UserID = @ArtistId');
+  if (hasArtistFilter) overdueWhere.push('EXISTS (SELECT 1 FROM TaskAssignment ta_ov WHERE ta_ov.TaskID = t.TaskID AND ta_ov.UserID = @ArtistId)');
   if (hasDateFilter) overdueWhere.push('t.CreatedDate >= @StartDate AND t.CreatedDate <= @EndDate');
 
   const overdueProjRes = await overdueReq.query(`
@@ -1210,7 +1223,6 @@ async function getAnalyticsReport({ projectId, stageId, artistId, dateRange, sta
     LEFT JOIN SequenceMaster seq ON s.SequenceId = seq.SequenceId
     LEFT JOIN ReelMaster r ON seq.ReelId = r.ReelId
     LEFT JOIN ProjectMaster pm ON r.ProjectId = pm.ProjectId
-    LEFT JOIN TaskAssignment ta ON t.TaskID = ta.TaskID
     WHERE ${overdueWhere.join(' AND ')}
     GROUP BY pm.ProjectCode, pm.ProjectName
     ORDER BY count DESC
@@ -1224,7 +1236,6 @@ async function getAnalyticsReport({ projectId, stageId, artistId, dateRange, sta
     LEFT JOIN SequenceMaster seq ON s.SequenceId = seq.SequenceId
     LEFT JOIN ReelMaster r ON seq.ReelId = r.ReelId
     LEFT JOIN ProjectMaster pm ON r.ProjectId = pm.ProjectId
-    LEFT JOIN TaskAssignment ta ON t.TaskID = ta.TaskID
     WHERE ${overdueWhere.join(' AND ')}
     GROUP BY wsm.StageName
     ORDER BY count DESC
@@ -1308,7 +1319,11 @@ async function getAnalyticsReport({ projectId, stageId, artistId, dateRange, sta
       COALESCE(SUM(tl.actualWorkedHours), 0) AS actualHours,
       COALESCE(SUM(t.EstimatedHours), 0) AS estimatedHours
     FROM TaskMaster t
-    LEFT JOIN TaskAssignment ta ON t.TaskID = ta.TaskID
+    LEFT JOIN (
+      SELECT TaskID, SUM(TargetHours) AS TargetHours, COUNT(AssignmentID) AS AssignmentCount
+      FROM TaskAssignment
+      GROUP BY TaskID
+    ) ta ON t.TaskID = ta.TaskID
     LEFT JOIN ShotMaster sm ON t.ShotID = sm.ShotId
     LEFT JOIN SequenceMaster seq ON sm.SequenceId = seq.SequenceId
     LEFT JOIN ReelMaster r ON seq.ReelId = r.ReelId

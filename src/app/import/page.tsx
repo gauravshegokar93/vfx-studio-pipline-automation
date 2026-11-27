@@ -13,9 +13,25 @@ import { formatDateLocal } from '@/lib/formatTime';
 import { importService, ImportBatch, ImportRow } from '@/services/importService';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { cn } from '@/lib/utils';
+import { useAuth } from '@/context/AuthContext';
+import { useLuminaStore } from '@/lib/store';
+
+const BID_SHEET_EDIT_ROLES = [
+    'Super Admin',
+    'Admin',
+    'Production Head',
+    'Project Manager',
+    'Team Lead',
+    'Lead'
+];
 
 export default function BidSheetImportPage() {
     const { toast } = useToast();
+    const { role: authRole } = useAuth();
+    const { currentUser } = useLuminaStore();
+    const currentRole = currentUser?.roleName || currentUser?.role || authRole;
+    const canEdit = Boolean(currentRole && BID_SHEET_EDIT_ROLES.includes(currentRole as string));
+
     const [file, setFile] = useState<File | null>(null);
     const [isUploading, setIsUploading] = useState(false);
     const [batches, setBatches] = useState<ImportBatch[]>([]);
@@ -58,15 +74,19 @@ export default function BidSheetImportPage() {
         setIsUploading(true);
         try {
             const data = await importService.uploadExcel(file);
-            toast({ title: 'Upload successful', description: `Imported ${data.TotalRecords} records.` });
+            const totalRecords = data?.TotalRecords ?? data?.data?.TotalRecords ?? 0;
+            const batchId = data?.ImportBatchID ?? data?.data?.ImportBatchID;
+
+            toast({ title: 'Upload successful', description: `Imported ${totalRecords} records.` });
             setFile(null);
             loadBatches();
-            if (data.ImportBatchID) {
-                const batch = await importService.getBatches().then(res => res.find(b => b.ImportBatchID === data.ImportBatchID));
+            if (batchId) {
+                const batch = await importService.getBatches().then(res => res.find(b => b.ImportBatchID === batchId));
                 if (batch) selectBatch(batch);
             }
         } catch (error: any) {
-            toast({ title: 'Upload failed', description: error.message || 'An error occurred', variant: 'destructive' });
+            const errorMsg = error.response?.data?.message || error.message || 'An error occurred during upload';
+            toast({ title: 'Upload failed', description: errorMsg, variant: 'destructive' });
         } finally {
             setIsUploading(false);
         }
@@ -118,6 +138,7 @@ export default function BidSheetImportPage() {
     };
 
     const startEditing = (row: ImportRow) => {
+        if (!canEdit) return;
         setEditingRow(row.BatchRowID);
         setEditData({ ...row });
     };
@@ -143,7 +164,7 @@ export default function BidSheetImportPage() {
     };
 
     const saveEdit = async () => {
-        if (!editingRow) return;
+        if (!editingRow || !canEdit) return;
         try {
             await importService.updateRow(editingRow, editData);
             setEditingRow(null);
@@ -156,7 +177,8 @@ export default function BidSheetImportPage() {
             }
             toast({ title: 'Shot and tasks synchronized successfully' });
         } catch (error: any) {
-            toast({ title: 'Failed to update row', description: error.message, variant: 'destructive' });
+            const errorMessage = error.response?.data?.message || error.message || 'Failed to update row';
+            toast({ title: 'Failed to update row', description: errorMessage, variant: 'destructive' });
         }
     };
 
@@ -470,9 +492,11 @@ export default function BidSheetImportPage() {
                                                             <TableCell>{row.ETA}</TableCell>
                                                             <TableCell>{row.Status}</TableCell>
                                                             <TableCell>
-                                                                <Button size="sm" variant="ghost" onClick={() => startEditing(row)}>
-                                                                    Edit
-                                                                </Button>
+                                                                {canEdit ? (
+                                                                    <Button size="sm" variant="ghost" onClick={() => startEditing(row)}>
+                                                                        Edit
+                                                                    </Button>
+                                                                ) : null}
                                                             </TableCell>
                                                         </>
                                                     )}

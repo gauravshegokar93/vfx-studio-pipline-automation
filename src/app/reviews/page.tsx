@@ -33,6 +33,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { useLuminaStore } from '@/lib/store';
+import { useAuth } from '@/context/AuthContext';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/hooks/use-toast';
 import {
@@ -44,7 +45,11 @@ import {
 
 export default function ReviewQueuePage() {
   const { currentUser } = useLuminaStore();
+  const { role: authRole } = useAuth();
   const { toast } = useToast();
+
+  const currentRole = currentUser?.roleName || currentUser?.role || authRole;
+  const canViewEstimatedBid = !['Artist', 'QC Artist'].includes(currentRole || '');
 
   const [queue, setQueue] = useState<TaskReviewQueueItem[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -182,9 +187,9 @@ export default function ReviewQueuePage() {
                   <TableHead>Task Code / Name</TableHead>
                   <TableHead>Assigned Artist</TableHead>
                   <TableHead>Stage</TableHead>
-                  <TableHead>Est Bid</TableHead>
-                  <TableHead>Target Bid</TableHead>
-                  <TableHead>Actual Logged</TableHead>
+                  {canViewEstimatedBid && <TableHead>Original Bid</TableHead>}
+                  <TableHead>Assigned Bid</TableHead>
+                  <TableHead>Utilized Bid</TableHead>
                   <TableHead>Submitted Date</TableHead>
                   <TableHead className="pr-6 text-right">Action</TableHead>
                 </TableRow>
@@ -205,7 +210,11 @@ export default function ReviewQueuePage() {
                     <TableCell>
                       <Badge variant="outline" className="text-crimson border-crimson/20 uppercase text-[10px]">{item.stageName || 'Stage'}</Badge>
                     </TableCell>
-                    <TableCell className="text-white font-mono text-xs">{item.estimatedBid.toFixed(2)} Bid</TableCell>
+                    {canViewEstimatedBid && (
+                      <TableCell className="text-white font-mono text-xs">
+                        {item.estimatedBid !== null && item.estimatedBid !== undefined ? `${item.estimatedBid.toFixed(2)} Bid` : '—'}
+                      </TableCell>
+                    )}
                     <TableCell className="text-yellow-500 font-mono text-xs font-bold">{item.targetBid.toFixed(2)} Bid</TableCell>
                     <TableCell className="text-crimson font-mono text-xs font-bold">
                       {item.actualWorkedHours.toFixed(1)} hrs <span className="text-muted-foreground text-[10px]">({item.actualWorkedBid.toFixed(2)} Bid)</span>
@@ -251,19 +260,25 @@ export default function ReviewQueuePage() {
 
             <div className="space-y-6 py-2">
               {/* Production Analytics Grid */}
-              <div className="grid grid-cols-4 gap-4 p-4 bg-card/70 rounded-lg border border-sidebar-border text-center">
+              <div className={cn("grid gap-4 p-4 bg-card/70 rounded-lg border border-sidebar-border text-center", canViewEstimatedBid ? "grid-cols-4" : "grid-cols-3")}>
+                {canViewEstimatedBid && (
+                  <div>
+                    <p className="text-[10px] uppercase font-bold text-muted-foreground">Original Bid</p>
+                    <p className="text-xl font-headline text-white">
+                      {selectedItem?.estimatedBid !== null && selectedItem?.estimatedBid !== undefined ? `${selectedItem.estimatedBid.toFixed(2)} Bid` : '—'}
+                    </p>
+                    <p className="text-[10px] text-muted-foreground">
+                      {selectedItem?.estimatedHours !== null && selectedItem?.estimatedHours !== undefined ? `${selectedItem.estimatedHours} hrs` : '—'}
+                    </p>
+                  </div>
+                )}
                 <div>
-                  <p className="text-[10px] uppercase font-bold text-muted-foreground">Estimated Bid</p>
-                  <p className="text-xl font-headline text-white">{selectedItem?.estimatedBid.toFixed(2)} Bid</p>
-                  <p className="text-[10px] text-muted-foreground">{selectedItem?.estimatedHours} hrs</p>
-                </div>
-                <div>
-                  <p className="text-[10px] uppercase font-bold text-muted-foreground">Target Bid</p>
+                  <p className="text-[10px] uppercase font-bold text-muted-foreground">Assigned Bid</p>
                   <p className="text-xl font-headline text-yellow-500">{selectedItem?.targetBid.toFixed(2)} Bid</p>
                   <p className="text-[10px] text-muted-foreground">{selectedItem?.targetHours} hrs</p>
                 </div>
                 <div>
-                  <p className="text-[10px] uppercase font-bold text-muted-foreground">Actual Logged</p>
+                  <p className="text-[10px] uppercase font-bold text-muted-foreground">Utilized Bid</p>
                   <p className="text-xl font-headline text-crimson">{selectedItem?.actualWorkedHours.toFixed(1)} hrs</p>
                   <p className="text-[10px] text-muted-foreground">{selectedItem?.actualWorkedBid.toFixed(2)} Bid</p>
                 </div>

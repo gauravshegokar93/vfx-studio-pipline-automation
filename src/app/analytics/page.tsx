@@ -331,22 +331,22 @@ export default function AnalyticsPage() {
               </Card>
 
               <Card className="bg-card border-sidebar-border p-4 flex flex-col justify-between shadow-lg">
-                <p className="text-[10px] font-bold text-muted-foreground uppercase">Estimated</p>
+                <p className="text-[10px] font-bold text-muted-foreground uppercase">Original Bid</p>
                 <h3 className="text-2xl font-headline font-bold text-white mt-1">{kpis?.estimatedBid} Bid</h3>
               </Card>
 
               <Card className="bg-card border-sidebar-border p-4 flex flex-col justify-between shadow-lg">
-                <p className="text-[10px] font-bold text-muted-foreground uppercase">Target</p>
+                <p className="text-[10px] font-bold text-muted-foreground uppercase">Assigned Bid</p>
                 <h3 className="text-2xl font-headline font-bold text-cyan-400 mt-1">{kpis?.allocatedTargetBid} Bid</h3>
               </Card>
 
               <Card className="bg-card border-sidebar-border p-4 flex flex-col justify-between shadow-lg">
-                <p className="text-[10px] font-bold text-muted-foreground uppercase">Actual Logged</p>
+                <p className="text-[10px] font-bold text-muted-foreground uppercase">Utilized Bid</p>
                 <h3 className="text-2xl font-headline font-bold text-green-400 mt-1">{kpis?.actualBid} Bid</h3>
               </Card>
 
               <Card className="bg-card border-sidebar-border p-4 flex flex-col justify-between shadow-lg">
-                <p className="text-[10px] font-bold text-muted-foreground uppercase">Remaining</p>
+                <p className="text-[10px] font-bold text-muted-foreground uppercase">Remaining Bid</p>
                 <h3 className="text-2xl font-headline font-bold text-amber-400 mt-1">{kpis?.remainingBid} Bid</h3>
               </Card>
             </div>
@@ -493,7 +493,7 @@ export default function AnalyticsPage() {
                     Bid vs Actual Production
                   </CardTitle>
                   <CardDescription>
-                    Comparison of Estimated Bid, Target Allocated Bid, and Actual Worked Bid by project.
+                    Comparison of Original Bid, Assigned Bid, and Utilized Bid by project.
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="h-[320px]">
@@ -507,9 +507,9 @@ export default function AnalyticsPage() {
                         formatter={(val: number) => [`${val} Bid`, 'Bid Value']}
                       />
                       <Legend />
-                      <Bar dataKey="estimatedBid" name="Estimated Bid" fill="#64748b" />
-                      <Bar dataKey="targetBid" name="Target Allocated Bid" fill="#38bdf8" />
-                      <Bar dataKey="actualBid" name="Actual Worked Bid" fill="#4ade80" />
+                      <Bar dataKey="estimatedBid" name="Original Bid" fill="#64748b" />
+                      <Bar dataKey="targetBid" name="Assigned Bid" fill="#38bdf8" />
+                      <Bar dataKey="actualBid" name="Utilized Bid" fill="#4ade80" />
                     </BarChart>
                   </ResponsiveContainer>
                 </CardContent>
@@ -528,7 +528,7 @@ export default function AnalyticsPage() {
                     Artist Workload Allocation
                   </CardTitle>
                   <CardDescription>
-                    Target Allocated Bid vs Actual Worked Bid per active artist.
+                    Assigned Bid vs Utilized Bid per active artist.
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="h-[320px]">
@@ -542,8 +542,8 @@ export default function AnalyticsPage() {
                         formatter={(val: number) => [`${val} Bid`, 'Bid Value']}
                       />
                       <Legend />
-                      <Bar dataKey="targetBid" name="Target Allocated Bid" fill="#a855f7" radius={[0, 4, 4, 0]} />
-                      <Bar dataKey="actualBid" name="Actual Worked Bid" fill="#22c55e" radius={[0, 4, 4, 0]} />
+                      <Bar dataKey="targetBid" name="Assigned Bid" fill="#a855f7" radius={[0, 4, 4, 0]} />
+                      <Bar dataKey="actualBid" name="Utilized Bid" fill="#22c55e" radius={[0, 4, 4, 0]} />
                     </BarChart>
                   </ResponsiveContainer>
                 </CardContent>
@@ -554,10 +554,10 @@ export default function AnalyticsPage() {
                 <CardHeader>
                   <CardTitle className="text-white font-headline flex items-center gap-2">
                     <Clock className="w-5 h-5 text-blue-400" />
-                    Actual Production Trend
+                    Utilized Production Trend
                   </CardTitle>
                   <CardDescription>
-                    Actual logged production converted from hours to Bid (TimeLog.WorkDate).
+                    Utilized production converted from hours to Bid (TimeLog.WorkDate).
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="h-[320px]">
@@ -573,9 +573,9 @@ export default function AnalyticsPage() {
                         <YAxis stroke="#a1a1aa" fontSize={12} unit=" Bid" />
                         <Tooltip
                           contentStyle={{ backgroundColor: '#18181b', borderColor: '#27272a', borderRadius: '8px', color: '#fff' }}
-                          formatter={(val: number) => [`${val} Bid`, 'Worked Bid']}
+                          formatter={(val: number) => [`${val} Bid`, 'Utilized Bid']}
                         />
-                        <Line type="monotone" dataKey="actualBid" name="Actual Worked Bid" stroke="#3b82f6" strokeWidth={3} dot={{ r: 4 }} />
+                        <Line type="monotone" dataKey="actualBid" name="Utilized Bid" stroke="#3b82f6" strokeWidth={3} dot={{ r: 4 }} />
                       </LineChart>
                     </ResponsiveContainer>
                   )}
@@ -592,7 +592,7 @@ export default function AnalyticsPage() {
                   Artist Workload Roster
                 </CardTitle>
                 <CardDescription>
-                  Active artist production breakdown ordered by Target Allocated Bid descending.
+                  Active artist production breakdown ordered by Assigned Bid descending.
                 </CardDescription>
               </CardHeader>
               <CardContent className="p-0 overflow-x-auto">
@@ -608,8 +608,8 @@ export default function AnalyticsPage() {
                       <th className="p-4 text-center">Completed</th>
                       <th className="p-4 text-center">Overdue</th>
                       <th className="p-4 text-center">Complexity</th>
-                      <th className="p-4 text-right">Target Bid</th>
-                      <th className="p-4 text-right">Actual Bid</th>
+                      <th className="p-4 text-right">Assigned Bid</th>
+                      <th className="p-4 text-right">Utilized Bid</th>
                       <th className="p-4 text-right">Remaining Bid</th>
                     </tr>
                   </thead>

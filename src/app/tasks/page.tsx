@@ -30,6 +30,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { useLuminaStore } from '@/lib/store';
+import { useAuth } from '@/context/AuthContext';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/hooks/use-toast';
 import Link from 'next/link';
@@ -37,7 +38,11 @@ import { taskService, TaskItem, TaskTimeSummary } from '@/services/taskService';
 
 export default function ArtistTasksPage() {
   const { currentUser } = useLuminaStore();
+  const { role: authRole } = useAuth();
   const { toast } = useToast();
+
+  const userRole = currentUser?.roleName || currentUser?.role || authRole;
+  const canViewEstimatedBid = !['Artist', 'QC Artist'].includes(userRole || '');
 
   const [artistTasks, setArtistTasks] = useState<TaskItem[]>([]);
   const [summaries, setSummaries] = useState<Record<number, TaskTimeSummary>>({});
@@ -148,10 +153,10 @@ export default function ArtistTasksPage() {
     }
   };
 
-  const totalAssignedBid = artistTasks.reduce((acc, t) => {
+  const totalAssignedBid = canViewEstimatedBid ? artistTasks.reduce((acc, t) => {
     const bid = t.estimatedBid !== undefined && t.estimatedBid !== null ? t.estimatedBid : (t.estimatedHours ? t.estimatedHours / 8 : 0);
     return acc + bid;
-  }, 0);
+  }, 0) : 0;
 
   const totalTargetBid = artistTasks.reduce((acc, t) => {
     const bid = t.targetBid !== undefined && t.targetBid !== null ? t.targetBid : (t.targetHours ? t.targetHours / 8 : 0);
@@ -175,13 +180,15 @@ export default function ArtistTasksPage() {
           </Button>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
+        <div className={cn("grid grid-cols-1 gap-6", canViewEstimatedBid ? "md:grid-cols-4" : "md:grid-cols-3")}>
+          {canViewEstimatedBid && (
+            <Card className="bg-card border-none p-6 shadow-lg">
+              <p className="text-xs font-bold text-muted-foreground uppercase">Original Bid</p>
+              <h3 className="text-3xl font-headline text-white mt-1">{totalAssignedBid.toFixed(2)} Bid</h3>
+            </Card>
+          )}
           <Card className="bg-card border-none p-6 shadow-lg">
-            <p className="text-xs font-bold text-muted-foreground uppercase">Assigned Bids</p>
-            <h3 className="text-3xl font-headline text-white mt-1">{totalAssignedBid.toFixed(2)} Bid</h3>
-          </Card>
-          <Card className="bg-card border-none p-6 shadow-lg">
-            <p className="text-xs font-bold text-muted-foreground uppercase">Target Allocation Bids</p>
+            <p className="text-xs font-bold text-muted-foreground uppercase">Total Assigned Bid</p>
             <h3 className="text-3xl font-headline text-blue-500 mt-1">{totalTargetBid.toFixed(2)} Bid</h3>
           </Card>
           <Card className="bg-card border-none p-6 shadow-lg">
@@ -209,9 +216,9 @@ export default function ArtistTasksPage() {
                   <TableHead>Stage</TableHead>
                   <TableHead>Complexity</TableHead>
                   <TableHead>Status</TableHead>
-                  <TableHead>Estimated Bid</TableHead>
-                  <TableHead>Target Bid</TableHead>
-                  <TableHead>Actual Logged</TableHead>
+                  {canViewEstimatedBid && <TableHead>Original Bid</TableHead>}
+                  <TableHead>Assigned Bid</TableHead>
+                  <TableHead>Utilized Bid</TableHead>
                   <TableHead className="pr-6 text-right">Actions</TableHead>
                 </TableRow>
               </TableHeader>
@@ -276,7 +283,9 @@ export default function ArtistTasksPage() {
                           {hasActive ? 'ACTIVE SESSION' : statusName}
                         </Badge>
                       </TableCell>
-                      <TableCell className="text-white font-mono text-xs">{estBid.toFixed(2)} Bid</TableCell>
+                      {canViewEstimatedBid && (
+                        <TableCell className="text-white font-mono text-xs">{estBid.toFixed(2)} Bid</TableCell>
+                      )}
                       <TableCell className="text-yellow-500 font-mono text-xs font-bold">{tgtBid.toFixed(2)} Bid</TableCell>
                       <TableCell className="text-crimson font-mono text-xs font-bold">
                         {actualHrs.toFixed(1)} hrs <span className="text-muted-foreground text-[10px]">({(actualHrs / 8).toFixed(2)} Bid)</span>

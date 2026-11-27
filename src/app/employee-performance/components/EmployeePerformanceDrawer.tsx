@@ -147,8 +147,8 @@ export default function EmployeePerformanceDrawer({ artistId, onClose }: Props) 
                   </div>
 
                   <div className="grid grid-cols-3 gap-4">
-                    <Card className="bg-sidebar-accent/30 border-sidebar-border"><CardContent className="p-4 flex items-center justify-between"><p className="text-xs uppercase font-bold text-muted-foreground">Target Bid</p><p className="font-mono text-xl font-bold">{formattedBid(data.kpi.targetBid)}</p></CardContent></Card>
-                    <Card className="bg-sidebar-accent/30 border-emerald-500/30"><CardContent className="p-4 flex items-center justify-between"><p className="text-xs uppercase font-bold text-emerald-400">Actual Bid</p><p className="font-mono text-xl font-bold text-emerald-400">{formattedBid(data.kpi.actualBid)}</p></CardContent></Card>
+                    <Card className="bg-sidebar-accent/30 border-sidebar-border"><CardContent className="p-4 flex items-center justify-between"><p className="text-xs uppercase font-bold text-muted-foreground">Assigned Bid</p><p className="font-mono text-xl font-bold">{formattedBid(data.kpi.targetBid)}</p></CardContent></Card>
+                    <Card className="bg-sidebar-accent/30 border-emerald-500/30"><CardContent className="p-4 flex items-center justify-between"><p className="text-xs uppercase font-bold text-emerald-400">Utilized Bid</p><p className="font-mono text-xl font-bold text-emerald-400">{formattedBid(data.kpi.actualBid)}</p></CardContent></Card>
                     <Card className="bg-sidebar-accent/30 border-sidebar-border"><CardContent className="p-4 flex items-center justify-between"><p className="text-xs uppercase font-bold text-muted-foreground">Remaining Bid</p><p className="font-mono text-xl font-bold">{formattedBid(data.kpi.remainingBid)}</p></CardContent></Card>
                   </div>
 
@@ -211,8 +211,8 @@ export default function EmployeePerformanceDrawer({ artistId, onClose }: Props) 
                               <TableHead className="text-crimson font-bold">Due Date</TableHead>
                               <TableHead className="text-crimson font-bold">Days Overdue</TableHead>
                               <TableHead className="text-crimson font-bold">Complexity</TableHead>
-                              <TableHead className="text-crimson font-bold text-right">Target Bid</TableHead>
-                              <TableHead className="text-crimson font-bold text-right pr-4">Actual Bid</TableHead>
+                              <TableHead className="text-crimson font-bold text-right">Assigned Bid</TableHead>
+                              <TableHead className="text-crimson font-bold text-right pr-4">Utilized Bid</TableHead>
                             </TableRow>
                           </TableHeader>
                           <TableBody>
@@ -260,9 +260,9 @@ export default function EmployeePerformanceDrawer({ artistId, onClose }: Props) 
                             <TableHead>Stage</TableHead>
                             <TableHead>Complexity</TableHead>
                             <TableHead>Status</TableHead>
-                            <TableHead className="text-right">Estimated Bid</TableHead>
-                            <TableHead className="text-right">Target Bid</TableHead>
-                            <TableHead className="text-right">Actual Bid</TableHead>
+                            <TableHead className="text-right">Original Bid</TableHead>
+                            <TableHead className="text-right">Assigned Bid</TableHead>
+                            <TableHead className="text-right">Utilized Bid</TableHead>
                             <TableHead className="text-right">Remaining Bid</TableHead>
                             <TableHead className="text-right pr-4">Due Date</TableHead>
                           </TableRow>
@@ -405,15 +405,15 @@ export default function EmployeePerformanceDrawer({ artistId, onClose }: Props) 
                       </div>
                       
                       <div className="bg-sidebar-accent/30 p-4 rounded-xl border border-sidebar-border">
-                        <p className="text-muted-foreground uppercase font-bold text-[10px]">Estimated Bid</p>
+                        <p className="text-muted-foreground uppercase font-bold text-[10px]">Original Bid</p>
                         <p className="text-white font-mono text-sm mt-1">{formattedBid(selectedTask.estimatedBid)}</p>
                       </div>
                       <div className="bg-sidebar-accent/30 p-4 rounded-xl border border-sidebar-border">
-                        <p className="text-muted-foreground uppercase font-bold text-[10px]">Target Bid</p>
+                        <p className="text-muted-foreground uppercase font-bold text-[10px]">Assigned Bid</p>
                         <p className="text-white font-mono text-sm mt-1">{formattedBid(selectedTask.targetBid)}</p>
                       </div>
                       <div className="bg-sidebar-accent/30 border-emerald-500/30 p-4 rounded-xl border">
-                        <p className="text-emerald-400 uppercase font-bold text-[10px]">Actual Bid</p>
+                        <p className="text-emerald-400 uppercase font-bold text-[10px]">Utilized Bid</p>
                         <p className="text-emerald-400 font-mono font-bold text-sm mt-1">{formattedBid(selectedTask.actualBid)}</p>
                       </div>
                       <div className="bg-sidebar-accent/30 p-4 rounded-xl border border-sidebar-border">

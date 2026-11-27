@@ -164,11 +164,11 @@ const ArtistCell = ({ task, parsedAssignments, handleOpenReassignModal, handleOp
               <div className="flex items-end justify-between pl-5">
                 <div className="flex items-center gap-3 text-[10px] font-mono">
                   <div className="flex flex-col">
-                    <span className="text-muted-foreground text-[8px] uppercase">Target</span>
+                    <span className="text-muted-foreground text-[8px] uppercase">Assigned</span>
                     <span className="text-yellow-400 font-bold">{formattedBid(tBid)}</span>
                   </div>
                   <div className="flex flex-col">
-                    <span className="text-muted-foreground text-[8px] uppercase">Actual</span>
+                    <span className="text-muted-foreground text-[8px] uppercase">Utilized</span>
                     <span className="text-emerald-400 font-bold">{formattedBid(aBid)}</span>
                   </div>
                   <div className="flex flex-col">
@@ -279,10 +279,7 @@ export default function DepartmentQueuePage() {
   } else if (selectedTask?.assignedArtist) {
     modalAllocatedBid = modalTgtBid;
   }
-  // Logged work from removed artists still consumes bid; only unworked bid is released.
-  const activeActualHours = (selectedTask ? getCurrentAssignments(selectedTask) : [])
-    .reduce((sum, a) => sum + (Number(a.actualHours) || 0), 0);
-  modalAllocatedBid += Math.max(0, (selectedTask?.actualHours || 0) - activeActualHours) / 8;
+  const modalAvailableBid = Math.max(0, modalEstBid - modalAllocatedBid);
   const newAssignmentsBid = Object.values(selectedArtistsData).reduce((sum, data) => sum + (Number(data.targetBid) || 0), 0);
   const modalRemainingBid = modalEstBid - modalAllocatedBid - newAssignmentsBid;
 
@@ -291,6 +288,9 @@ export default function DepartmentQueuePage() {
   const [targetBid, setTargetBid] = useState<number>(0);
   const [remarks, setRemarks] = useState<string>('');
   const [adjusting, setAdjusting] = useState(false);
+  const [selectedAdjustUserId, setSelectedAdjustUserId] = useState<number | null>(null);
+  const [adjustEligibleArtists, setAdjustEligibleArtists] = useState<any[]>([]);
+  const [loadingAdjustArtists, setLoadingAdjustArtists] = useState(false);
 
   // Unassign Modal
   const [unassignModalOpen, setUnassignModalOpen] = useState(false);
@@ -388,14 +388,28 @@ export default function DepartmentQueuePage() {
       return;
     }
 
+    for (const artistId of selectedIds) {
+      const data = selectedArtistsData[artistId];
+      const bidVal = Number(data.targetBid);
+      if (isNaN(bidVal) || bidVal <= 0) {
+        toast({
+          title: 'Validation Error',
+          description: `Assigned bid for ${data.artist?.FullName || data.artist?.fullName || 'artist'} must be greater than 0.`,
+          variant: 'destructive'
+        });
+        return;
+      }
+    }
+
     if (modalRemainingBid < -0.001) {
-      toast({ title: 'Validation Error', description: `Allocation exceeds the available ${(modalEstBid - modalAllocatedBid).toFixed(2)} Bid.`, variant: 'destructive' });
+      toast({ title: 'Validation Error', description: `Allocation exceeds the available ${modalAvailableBid.toFixed(2)} Bid.`, variant: 'destructive' });
       return;
     }
 
     setAssigning(true);
     let successCount = 0;
     let failCount = 0;
+    let lastError = '';
 
     for (const artistId of selectedIds) {
       const data = selectedArtistsData[artistId];
@@ -406,10 +420,15 @@ export default function DepartmentQueuePage() {
           targetBid: Number(data.targetBid) || 0,
           remarks: globalRemarks
         });
-        if (result.success) successCount++;
-        else failCount++;
-      } catch (err) {
+        if (result.success) {
+          successCount++;
+        } else {
+          failCount++;
+          if (result.message) lastError = result.message;
+        }
+      } catch (err: any) {
         failCount++;
+        if (err.message) lastError = err.message;
       }
     }
 
@@ -420,31 +439,75 @@ export default function DepartmentQueuePage() {
       setAssignModalOpen(false);
       loadData();
     } else if (successCount > 0 && failCount > 0) {
-      toast({ title: 'Partial Success', description: `Assigned ${successCount} artist(s), but ${failCount} failed.`, variant: 'destructive' });
+      toast({ title: 'Partial Success', description: `Assigned ${successCount} artist(s), but ${failCount} failed: ${lastError}`, variant: 'destructive' });
       setAssignModalOpen(false);
       loadData();
     } else {
-      toast({ title: 'Assignment Failed', description: 'Failed to assign artists.', variant: 'destructive' });
+      toast({ title: 'Assignment Failed', description: lastError || 'Failed to assign artists.', variant: 'destructive' });
     }
   };
 
-  const handleOpenAdjustModal = (e: React.MouseEvent, task: TaskItem) => {
+  const handleOpenAdjustModal = async (e: React.MouseEvent, task: TaskItem) => {
     e.stopPropagation();
     setSelectedTask(task);
-    setTargetBid(task.targetBid || 0);
     setRemarks('');
     setAdjustModalOpen(true);
+    setLoadingAdjustArtists(true);
+
+    let assignedList: { userId: number; artistName: string; targetHours: number }[] = [];
+    if (task.assignmentsJson) {
+      try {
+        const parsed = typeof task.assignmentsJson === 'string' ? JSON.parse(task.assignmentsJson) : task.assignmentsJson;
+        if (Array.isArray(parsed)) {
+          assignedList = parsed.map((a: any) => ({
+            userId: Number(a.userId),
+            artistName: a.artistName || 'Artist',
+            targetHours: Number(a.targetHours) || 0
+          }));
+        }
+      } catch (err) {}
+    }
+    if (assignedList.length === 0 && task.assignedArtistId) {
+      assignedList = [{
+        userId: Number(task.assignedArtistId),
+        artistName: task.assignedArtist || 'Artist',
+        targetHours: Number(task.targetHours) || 0
+      }];
+    }
+
+    const defaultUserId = assignedList.length > 0 ? assignedList[0].userId : null;
+    const defaultBid = assignedList.length > 0 ? (assignedList[0].targetHours / 8) : (task.targetBid || 0);
+
+    setSelectedAdjustUserId(defaultUserId);
+    setTargetBid(defaultBid);
+
+    try {
+      const eligible = await taskService.getEligibleArtists(task.taskId);
+      setAdjustEligibleArtists(eligible || []);
+      if (!defaultUserId && eligible && eligible.length > 0) {
+        setSelectedAdjustUserId(eligible[0].userId || eligible[0].id);
+      }
+    } catch (err) {
+      console.error('[handleOpenAdjustModal] Error fetching eligible artists:', err);
+    } finally {
+      setLoadingAdjustArtists(false);
+    }
   };
 
   const handleExecuteAdjustTarget = async () => {
     if (!selectedTask) return;
+    if (!selectedAdjustUserId) {
+      toast({ title: 'Validation Error', description: 'Please select an artist to adjust or assign target.', variant: 'destructive' });
+      return;
+    }
     setAdjusting(true);
     try {
       await taskService.adjustTarget(selectedTask.taskId, {
+        userId: selectedAdjustUserId,
         targetBid: targetBid,
         remarks: remarks
       });
-      toast({ title: 'Target Adjusted', description: `Target bid for ${selectedTask.taskCode} updated to ${targetBid} Bid.` });
+      toast({ title: 'Assigned Bid Adjusted', description: `Assigned bid for ${selectedTask.taskCode} updated to ${targetBid.toFixed(2)} Bid.` });
       setAdjustModalOpen(false);
       loadData();
     } catch (err: any) {
@@ -676,9 +739,9 @@ export default function DepartmentQueuePage() {
                   <TableHead>Stage</TableHead>
                   <TableHead>Artist</TableHead>
                   <TableHead>Status</TableHead>
-                  <TableHead>Estimated Bid</TableHead>
-                  <TableHead>Target Bid</TableHead>
-                  <TableHead>Actual Bid</TableHead>
+                  <TableHead>Original Bid</TableHead>
+                  <TableHead>Assigned Bid</TableHead>
+                  <TableHead>Utilized Bid</TableHead>
                   <TableHead>Remaining Bid</TableHead>
                   <TableHead>Due Date</TableHead>
                   <TableHead className="pr-6 text-right">Assign Action</TableHead>
@@ -776,7 +839,7 @@ export default function DepartmentQueuePage() {
                         <div className="flex items-center gap-1.5">
                           {formattedBid(estBid)}
                           {task.assignedArtist && tgtBid > estBid && (
-                            <span title="Target exceeds Client Estimate"><AlertCircle className="w-3 h-3 text-red-500" /></span>
+                            <span title="Assigned bid exceeds Original Bid"><AlertCircle className="w-3 h-3 text-red-500" /></span>
                           )}
                         </div>
                       </TableCell>
@@ -802,7 +865,7 @@ export default function DepartmentQueuePage() {
                         ) : (
                           <div className="flex items-center justify-end gap-2">
                             <Button size="sm" variant="outline" className="hover:bg-yellow-500 hover:text-white transition-all text-xs border-sidebar-border" onClick={(e) => handleOpenAdjustModal(e, task)}>
-                              Adjust Target
+                              Adjust Assigned Bid
                             </Button>
                             {actionRemainingBid > 0.001 ? (
                               <Button size="sm" variant="outline" className="hover:bg-crimson hover:text-white transition-all text-xs border-sidebar-border text-crimson" onClick={(e) => handleOpenAssignModal(e, task)}>
@@ -861,7 +924,7 @@ export default function DepartmentQueuePage() {
                   <p className="text-white font-bold text-sm">{selectedTask?.shotCode} — {selectedTask?.stage}</p>
                 </div>
                 <div>
-                  <p className="text-muted-foreground uppercase font-bold text-[10px]">Task Bid</p>
+                  <p className="text-muted-foreground uppercase font-bold text-[10px]">Original Bid</p>
                   <p className="text-white font-mono font-bold text-sm">
                     {formattedBid(modalEstBid)}
                   </p>
@@ -917,14 +980,14 @@ export default function DepartmentQueuePage() {
                 </div>
               )}
 
-              {/* Artist Selection */}
+              {/* Assignee Selection */}
               <div className="space-y-3">
-                <Label className="text-xs uppercase font-bold text-muted-foreground tracking-widest">Add Artists</Label>
+                <Label className="text-xs uppercase font-bold text-muted-foreground tracking-widest">Add Assignees</Label>
                 {loadingArtists ? (
-                  <div className="text-center py-4 text-muted-foreground text-xs">Loading eligible artists...</div>
+                  <div className="text-center py-4 text-muted-foreground text-xs">Loading eligible assignees...</div>
                 ) : visibleActiveArtists.length === 0 ? (
                   <div className="text-center py-4 text-muted-foreground text-xs font-bold border border-sidebar-border rounded-xl bg-sidebar-accent/20">
-                    {activeArtists.length === 0 ? 'No eligible active artists are available for this pipeline stage.' : 'No artists match your search.'}
+                    {activeArtists.length === 0 ? 'No eligible active users are available for this pipeline stage.' : 'No users match your search.'}
                   </div>
                 ) : (
                   <div className="space-y-2 max-h-[300px] overflow-y-auto pr-1 custom-scrollbar">
@@ -970,7 +1033,8 @@ export default function DepartmentQueuePage() {
                             <div>
                               <p className={cn("text-sm font-bold", isSelected ? "text-white" : "text-muted-foreground")}>{artist.FullName || artist.fullName}</p>
                               <p className="text-[10px] text-muted-foreground">
-                                {artist.DepartmentName || artist.departmentName || 'Artist'}
+                                <span className="font-semibold text-white/80">{artist.RoleName || artist.roleName || 'Artist'}</span>
+                                {(artist.DepartmentName || artist.departmentName) ? ` • ${artist.DepartmentName || artist.departmentName}` : ''}
                                 {artist.TeamName ? ` • ${artist.TeamName}` : ''}
                               </p>
                             </div>
@@ -986,7 +1050,7 @@ export default function DepartmentQueuePage() {
                         </div>
                         {isSelected && (
                           <div className="pl-11 pr-2 pt-2 border-t border-emerald-500/20 flex items-center justify-between">
-                            <Label className="text-xs text-emerald-500 uppercase font-bold">Target Bid</Label>
+                            <Label className="text-xs text-emerald-500 uppercase font-bold">Assigned Bid</Label>
                             <Input
                               type="number"
                               step="0.1"
@@ -1019,7 +1083,7 @@ export default function DepartmentQueuePage() {
 
               {modalRemainingBid < -0.001 && (
                 <div className="p-3 mt-4 rounded-xl border border-red-500/30 bg-red-500/10 text-red-400 text-xs font-bold flex items-center justify-center">
-                  Allocation exceeds the available {formattedBid(modalEstBid - modalAllocatedBid)}.
+                  Allocation exceeds the available {modalAvailableBid.toFixed(2)} Bid.
                 </div>
               )}
             </div>
@@ -1036,110 +1100,187 @@ export default function DepartmentQueuePage() {
           <DialogContent className="bg-sidebar border-sidebar-border text-white max-w-lg">
             <DialogHeader>
               <DialogTitle className="text-2xl font-headline flex items-center gap-3">
-                <Briefcase className="text-yellow-400" /> Adjust Target: {selectedTask?.taskCode}
+                <Briefcase className="text-yellow-400" /> Adjust Assigned Bid: {selectedTask?.taskCode}
               </DialogTitle>
-              <DialogDescription className="hidden">Form to adjust target bid.</DialogDescription>
+              <DialogDescription className="hidden">Form to adjust assigned bid.</DialogDescription>
             </DialogHeader>
 
-            <div className="space-y-6 py-4">
-              {/* Context Stats */}
-              <div className="grid grid-cols-2 gap-4">
-                <div className="bg-sidebar-accent/50 p-4 rounded-xl border border-sidebar-border">
-                  <p className="text-muted-foreground uppercase font-bold text-[10px]">Assigned Artist</p>
-                  <div className="text-white font-bold text-sm flex flex-col gap-1 mt-1">
-                    {(() => {
-                      if (selectedTask?.assignmentsJson) {
-                        try {
-                          const assignments = typeof selectedTask.assignmentsJson === 'string' ? JSON.parse(selectedTask.assignmentsJson) : selectedTask.assignmentsJson;
-                          if (Array.isArray(assignments) && assignments.length > 0) {
-                            return assignments.map((a: any, i: number) => (
-                              <div key={i} className="flex items-center gap-2">
-                                <UserCircle className="w-4 h-4 text-blue-400 shrink-0" />
-                                <span>{a.artistName} <span className="text-muted-foreground text-[10px] font-normal ml-1">({(a.targetHours / 8).toFixed(1)})</span></span>
-                              </div>
-                            ));
-                          }
-                        } catch (e) {}
-                      }
-                      return (
-                        <div className="flex items-center gap-2">
-                          <UserCircle className="w-4 h-4 text-blue-400" />
-                          <span>{selectedTask?.assignedArtist || 'Unassigned'}</span>
-                        </div>
-                      );
-                    })()}
-                  </div>
-                </div>
-                <div className="bg-sidebar-accent/50 p-4 rounded-xl border border-sidebar-border">
-                  <p className="text-muted-foreground uppercase font-bold text-[10px]">Client Estimate</p>
-                  <p className="text-white font-mono font-bold text-sm mt-1">
-                    {formattedBid(selectedTask?.estimatedBid !== undefined && selectedTask?.estimatedBid !== null ? selectedTask.estimatedBid : (selectedTask?.estimatedHours ? selectedTask.estimatedHours / 8 : 0))}
-                  </p>
-                </div>
-                <div className="bg-sidebar-accent/50 p-4 rounded-xl border border-sidebar-border">
-                  <p className="text-muted-foreground uppercase font-bold text-[10px]">Actual Logged</p>
-                  <p className="text-emerald-400 font-mono font-bold text-sm mt-1">
-                    {formattedBid(selectedTask?.actualHours ? selectedTask.actualHours / 8 : 0)}
-                  </p>
-                </div>
-                <div className="bg-sidebar-accent/50 p-4 rounded-xl border border-sidebar-border">
-                  <p className="text-muted-foreground uppercase font-bold text-[10px]">Target Remaining</p>
-                  <p className="text-crimson font-mono font-bold text-sm mt-1">
-                    {formattedBid(Math.max(0, (selectedTask?.targetHours || 0) - (selectedTask?.actualHours || 0)) / 8)}
-                  </p>
-                </div>
-              </div>
+            {(() => {
+              const assignedArtistsList: { userId: number; artistName: string; targetHours: number }[] = (() => {
+                if (selectedTask?.assignmentsJson) {
+                  try {
+                    const parsed = typeof selectedTask.assignmentsJson === 'string' ? JSON.parse(selectedTask.assignmentsJson) : selectedTask.assignmentsJson;
+                    if (Array.isArray(parsed)) return parsed.map((a: any) => ({
+                      userId: Number(a.userId),
+                      artistName: a.artistName || 'Artist',
+                      targetHours: Number(a.targetHours) || 0
+                    }));
+                  } catch (err) {}
+                }
+                if (selectedTask?.assignedArtistId) {
+                  return [{
+                    userId: Number(selectedTask.assignedArtistId),
+                    artistName: selectedTask.assignedArtist || 'Artist',
+                    targetHours: Number(selectedTask.targetHours) || 0
+                  }];
+                }
+                return [];
+              })();
 
-              {/* Warning Area */}
-              {selectedTask && (
-                (() => {
-                  const estBid = selectedTask.estimatedBid !== undefined && selectedTask.estimatedBid !== null ? selectedTask.estimatedBid : (selectedTask.estimatedHours ? selectedTask.estimatedHours / 8 : 0);
-                  if (targetBid > estBid) {
-                    return (
-                      <div className="bg-red-500/10 border border-red-500/30 p-3 rounded-lg flex items-center gap-3">
-                        <AlertCircle className="w-5 h-5 text-red-500 shrink-0" />
-                        <p className="text-xs text-red-400 font-medium">Warning: Target allocation ({targetBid.toFixed(2)} Bid) exceeds client estimate ({estBid.toFixed(2)} Bid).</p>
+              const otherEligibleArtists = adjustEligibleArtists.filter(
+                (ea: any) => !assignedArtistsList.some(aa => aa.userId === Number(ea.userId || ea.id))
+              );
+
+              const estBid = selectedTask?.estimatedBid !== undefined && selectedTask?.estimatedBid !== null
+                ? selectedTask.estimatedBid
+                : (selectedTask?.estimatedHours ? selectedTask.estimatedHours / 8 : 0);
+
+              const otherTargetHours = assignedArtistsList
+                .filter(a => a.userId !== selectedAdjustUserId)
+                .reduce((sum, a) => sum + a.targetHours, 0);
+
+              const otherTargetBid = otherTargetHours / 8;
+              const maxAllowedBid = Math.max(0, estBid - otherTargetBid);
+              const isOverAllocated = targetBid > maxAllowedBid + 0.001;
+              const isSelectedArtistAssigned = assignedArtistsList.some(a => a.userId === selectedAdjustUserId);
+
+              const totalAssignedBid = assignedArtistsList.reduce((sum, a) => sum + a.targetHours, 0) / 8;
+              const availableRemainingBid = Math.max(0, estBid - totalAssignedBid);
+
+              return (
+                <div className="space-y-6 py-4">
+                  {/* Context Stats */}
+                  <div className="grid grid-cols-2 gap-4">
+                    <div className="bg-sidebar-accent/50 p-4 rounded-xl border border-sidebar-border">
+                      <p className="text-muted-foreground uppercase font-bold text-[10px]">Assigned Artist(s)</p>
+                      <div className="text-white font-bold text-sm flex flex-col gap-1 mt-1">
+                        {assignedArtistsList.length > 0 ? (
+                          assignedArtistsList.map((a, i) => (
+                            <div key={i} className="flex items-center gap-2">
+                              <UserCircle className="w-4 h-4 text-blue-400 shrink-0" />
+                              <span>{a.artistName} <span className="text-muted-foreground text-[10px] font-normal ml-1">({(a.targetHours / 8).toFixed(2)} Bid)</span></span>
+                            </div>
+                          ))
+                        ) : (
+                          <span className="text-muted-foreground font-normal italic">Unassigned</span>
+                        )}
                       </div>
-                    );
-                  }
-                  return null;
-                })()
-              )}
+                    </div>
+                    <div className="bg-sidebar-accent/50 p-4 rounded-xl border border-sidebar-border">
+                      <p className="text-muted-foreground uppercase font-bold text-[10px]">Original Bid</p>
+                      <p className="text-white font-mono font-bold text-sm mt-1">{formattedBid(estBid)}</p>
+                    </div>
+                    <div className="bg-sidebar-accent/50 p-4 rounded-xl border border-sidebar-border">
+                      <p className="text-muted-foreground uppercase font-bold text-[10px]">Total Assigned Bid</p>
+                      <p className="text-blue-400 font-mono font-bold text-sm mt-1">{formattedBid(totalAssignedBid)}</p>
+                    </div>
+                    <div className="bg-sidebar-accent/50 p-4 rounded-xl border border-sidebar-border">
+                      <p className="text-muted-foreground uppercase font-bold text-[10px]">Available Unassigned</p>
+                      <p className="text-emerald-400 font-mono font-bold text-sm mt-1">{formattedBid(availableRemainingBid)}</p>
+                    </div>
+                  </div>
 
-              {/* Input */}
-              <div className="space-y-3">
-                <Label className="text-xs uppercase font-bold text-muted-foreground">New Target Allocation (Bid)</Label>
-                <div className="relative">
-                  <Input
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    value={targetBid}
-                    onChange={(e) => setTargetBid(parseFloat(e.target.value) || 0)}
-                    className="bg-sidebar-accent/40 border-sidebar-border text-white text-lg font-mono py-6 pl-4 font-bold rounded-xl"
-                  />
-                  <div className="absolute right-4 top-1/2 -translate-y-1/2 text-xs font-bold text-muted-foreground uppercase">Bid ({targetBid * 8} Hours)</div>
+                  {/* Artist Selection */}
+                  <div className="space-y-2">
+                    <Label className="text-xs uppercase font-bold text-muted-foreground">Select Artist to Adjust / Assign Bid</Label>
+                    {loadingAdjustArtists ? (
+                      <div className="text-xs text-muted-foreground flex items-center gap-2 p-2">
+                        <RefreshCw className="w-3 h-3 animate-spin text-yellow-400" /> Loading available artists...
+                      </div>
+                    ) : (
+                      <select
+                        value={selectedAdjustUserId || ''}
+                        onChange={(e) => {
+                          const uid = Number(e.target.value);
+                          setSelectedAdjustUserId(uid);
+                          const existing = assignedArtistsList.find(a => a.userId === uid);
+                          if (existing) {
+                            setTargetBid(existing.targetHours / 8);
+                          } else {
+                            const allAssignedHours = assignedArtistsList.reduce((sum, a) => sum + a.targetHours, 0);
+                            const availableForNew = Math.max(0, estBid - (allAssignedHours / 8));
+                            setTargetBid(availableForNew);
+                          }
+                        }}
+                        className="w-full bg-sidebar-accent/60 border border-sidebar-border text-white text-sm p-3 rounded-xl focus:outline-none focus:ring-1 focus:ring-yellow-400"
+                      >
+                        <option value="" disabled>-- Select Artist --</option>
+                        {assignedArtistsList.length > 0 && (
+                          <optgroup label="Currently Assigned Artists">
+                            {assignedArtistsList.map(a => (
+                              <option key={`assigned-${a.userId}`} value={a.userId}>
+                                {a.artistName} (Current: {(a.targetHours / 8).toFixed(2)} Bid)
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                        {otherEligibleArtists.length > 0 && (
+                          <optgroup label="Other Eligible Artists (Assign Remaining Bid)">
+                            {otherEligibleArtists.map(ea => (
+                              <option key={`eligible-${ea.userId || ea.id}`} value={ea.userId || ea.id}>
+                                {ea.fullName || ea.name} ({ea.roleName || ea.role || 'Artist'}) - {ea.departmentName || 'Dept'}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                      </select>
+                    )}
+                    <div className="flex items-center justify-between text-[11px] text-muted-foreground pt-1">
+                      <span>{isSelectedArtistAssigned ? 'Adjusting existing artist allocation' : 'Creating new allocation for artist'}</span>
+                      <span className="font-mono text-yellow-400 font-semibold">Max Available: {maxAllowedBid.toFixed(2)} Bid</span>
+                    </div>
+                  </div>
+
+                  {/* Warning Area */}
+                  {isOverAllocated && (
+                    <div className="bg-red-500/10 border border-red-500/30 p-3 rounded-lg flex items-center gap-3">
+                      <AlertCircle className="w-5 h-5 text-red-500 shrink-0" />
+                      <p className="text-xs text-red-400 font-medium">
+                        Allocation exceeds available capacity. Maximum allowed for this artist is {maxAllowedBid.toFixed(2)} Bid.
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Input */}
+                  <div className="space-y-3">
+                    <Label className="text-xs uppercase font-bold text-muted-foreground">Assigned Bid for Selected Artist</Label>
+                    <div className="relative">
+                      <Input
+                        type="number"
+                        step="0.01"
+                        min="0.01"
+                        value={targetBid}
+                        onChange={(e) => setTargetBid(parseFloat(e.target.value) || 0)}
+                        className="bg-sidebar-accent/40 border-sidebar-border text-white text-lg font-mono py-6 pl-4 font-bold rounded-xl"
+                      />
+                      <div className="absolute right-4 top-1/2 -translate-y-1/2 text-xs font-bold text-muted-foreground uppercase">Bid ({(targetBid * 8).toFixed(1)} Hours)</div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-3">
+                    <Label className="text-xs uppercase font-bold text-muted-foreground">Remarks (Optional)</Label>
+                    <textarea
+                      value={remarks}
+                      onChange={(e) => setRemarks(e.target.value)}
+                      className="w-full bg-sidebar-accent/40 border-sidebar-border text-white text-sm p-3 rounded-xl min-h-[80px] focus:outline-none focus:ring-1 focus:ring-crimson resize-none"
+                      placeholder="Reason for adjustment..."
+                    />
+                  </div>
+
+                  <DialogFooter className="border-t border-sidebar-border pt-4 gap-2">
+                    <Button variant="ghost" onClick={() => setAdjustModalOpen(false)} className="text-muted-foreground hover:text-white">Cancel</Button>
+                    <Button
+                      onClick={handleExecuteAdjustTarget}
+                      disabled={adjusting || !selectedAdjustUserId || targetBid <= 0 || isOverAllocated}
+                      className="bg-yellow-500 hover:bg-yellow-600 text-black font-bold px-8"
+                    >
+                      {adjusting ? <RefreshCw className="w-4 h-4 mr-2 animate-spin" /> : <Briefcase className="w-4 h-4 mr-2" />}
+                      Save Adjustment
+                    </Button>
+                  </DialogFooter>
                 </div>
-              </div>
-
-              <div className="space-y-3">
-                <Label className="text-xs uppercase font-bold text-muted-foreground">Remarks (Optional)</Label>
-                <textarea
-                  value={remarks}
-                  onChange={(e) => setRemarks(e.target.value)}
-                  className="w-full bg-sidebar-accent/40 border-sidebar-border text-white text-sm p-3 rounded-xl min-h-[80px] focus:outline-none focus:ring-1 focus:ring-crimson resize-none"
-                  placeholder="Reason for adjustment..."
-                />
-              </div>
-            </div>
-
-            <DialogFooter className="border-t border-sidebar-border pt-4 gap-2">
-              <Button variant="ghost" onClick={() => setAdjustModalOpen(false)} className="text-muted-foreground hover:text-white">Cancel</Button>
-              <Button onClick={handleExecuteAdjustTarget} disabled={adjusting} className="bg-yellow-500 hover:bg-yellow-600 text-black font-bold px-8">
-                {adjusting ? <RefreshCw className="w-4 h-4 mr-2 animate-spin" /> : <Briefcase className="w-4 h-4 mr-2" />}
-                Save Adjustment
-              </Button>
-            </DialogFooter>
+              );
+            })()}
           </DialogContent>
         </Dialog>
       <Dialog open={unassignModalOpen} onOpenChange={setUnassignModalOpen}>
@@ -1257,11 +1398,11 @@ export default function DepartmentQueuePage() {
                     <p className="text-xs text-muted-foreground mb-3">{selectedTask?.stage || 'General'}</p>
                     <div className="flex justify-center gap-6 text-sm">
                       <div>
-                        <span className="text-muted-foreground">Target: </span>
+                        <span className="text-muted-foreground">Assigned: </span>
                         <span className="font-mono text-yellow-400 font-bold">{origTargetBid.toFixed(2)} Bid</span>
                       </div>
                       <div>
-                        <span className="text-muted-foreground">Actual: </span>
+                        <span className="text-muted-foreground">Utilized: </span>
                         <span className="font-mono text-emerald-400 font-bold">{origActualBid.toFixed(2)} Bid</span>
                       </div>
                       <div>
@@ -1296,11 +1437,11 @@ export default function DepartmentQueuePage() {
                         <p className="text-xs text-blue-400/70 mb-3">{selectedUser.departmentName || (selectedUser as any).DepartmentName || 'Artist'}</p>
                         <div className="flex justify-center gap-6 text-sm">
                           <div>
-                            <span className="text-blue-400/70">Target after transfer: </span>
+                            <span className="text-blue-400/70">Assigned after transfer: </span>
                             <span className="font-mono text-blue-400 font-bold">{remBid.toFixed(2)} Bid</span>
                           </div>
                           <div>
-                            <span className="text-blue-400/70">Actual: </span>
+                            <span className="text-blue-400/70">Utilized: </span>
                             <span className="font-mono text-emerald-400 font-bold">0.00 Bid</span>
                           </div>
                           <div>

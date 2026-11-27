@@ -127,19 +127,19 @@ export default function DepartmentProgressPage() {
         {/* Studio Bid Overview Summary Cards */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
           <Card className="bg-card border-none p-6 shadow-xl">
-            <p className="text-xs font-bold text-muted-foreground uppercase">Total Estimated Bid</p>
+            <p className="text-xs font-bold text-muted-foreground uppercase">Total Original Bid</p>
             <h3 className="text-3xl font-headline text-white mt-1">{formattedBid(totalEstimatedBid)}</h3>
             <p className="text-[10px] text-muted-foreground mt-2 uppercase font-semibold">Planned Production Volume</p>
           </Card>
 
           <Card className="bg-card border-none p-6 shadow-xl">
-            <p className="text-xs font-bold text-muted-foreground uppercase">Allocated Target Bid</p>
+            <p className="text-xs font-bold text-muted-foreground uppercase">Total Assigned Bid</p>
             <h3 className="text-3xl font-headline text-yellow-400 mt-1">{formattedBid(totalTargetBid)}</h3>
             <p className="text-[10px] text-muted-foreground mt-2 uppercase font-semibold">Allocated Artist Targets</p>
           </Card>
 
           <Card className="bg-card border-none p-6 shadow-xl">
-            <p className="text-xs font-bold text-muted-foreground uppercase">Actual Worked Bid</p>
+            <p className="text-xs font-bold text-muted-foreground uppercase">Utilized Bid</p>
             <h3 className="text-3xl font-headline text-emerald-400 mt-1">{formattedBid(totalActualBid)}</h3>
             <p className="text-[10px] text-muted-foreground mt-2 uppercase font-semibold">Logged Execution Time</p>
           </Card>
@@ -194,11 +194,11 @@ export default function DepartmentProgressPage() {
 
               <div className="pt-3 border-t border-sidebar-border grid grid-cols-2 gap-2 text-[11px] font-mono">
                 <div>
-                  <span className="text-muted-foreground block text-[9px] uppercase">Target Bid</span>
+                  <span className="text-muted-foreground block text-[9px] uppercase">Assigned Bid</span>
                   <span className="text-yellow-400 font-bold">{formattedBid(dept.targetBid)}</span>
                 </div>
                 <div className="text-right">
-                  <span className="text-muted-foreground block text-[9px] uppercase">Actual Worked</span>
+                  <span className="text-muted-foreground block text-[9px] uppercase">Utilized Bid</span>
                   <span className="text-emerald-400 font-bold">{formattedBid(dept.actualBid)}</span>
                 </div>
               </div>
@@ -225,9 +225,9 @@ export default function DepartmentProgressPage() {
                   <TableHead className="text-center">Review</TableHead>
                   <TableHead className="text-center">Rework</TableHead>
                   <TableHead className="text-center">Completed</TableHead>
-                  <TableHead className="text-right">Estimated Bid</TableHead>
-                  <TableHead className="text-right">Target Bid</TableHead>
-                  <TableHead className="text-right">Actual Bid</TableHead>
+                  <TableHead className="text-right">Original Bid</TableHead>
+                  <TableHead className="text-right">Assigned Bid</TableHead>
+                  <TableHead className="text-right">Utilized Bid</TableHead>
                   <TableHead className="pr-6 text-right">Remaining Bid</TableHead>
                 </TableRow>
               </TableHeader>

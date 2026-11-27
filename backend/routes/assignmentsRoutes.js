@@ -7,12 +7,12 @@ const { logTaskHistory, createNotification } = require('../utils/historyHelper')
 
 // secured: roles that can WRITE assignments
 function secured(handler) {
-  return authMiddleware(['Super Admin', 'Production Head', 'Project Manager', 'Team Lead', 'Lead'], handler);
+  return authMiddleware(['Super Admin', 'Admin', 'Production Head', 'Project Manager', 'Team Lead', 'Lead'], handler);
 }
 
 // securedReadOnly: roles that can READ assignment data
 function securedReadOnly(handler) {
-  return authMiddleware(['Super Admin', 'Production Head', 'Project Manager', 'Team Lead', 'Lead', 'Artist', 'QC Artist'], handler);
+  return authMiddleware(['Super Admin', 'Admin', 'Production Head', 'Project Manager', 'Team Lead', 'Lead', 'Artist', 'QC Artist'], handler);
 }
 
 // Helper: Determine Lead department and mapped workflow stage
@@ -53,35 +53,60 @@ async function getLeadDepartment(pool, reqUser) {
   return { deptId, deptName, stageId };
 }
 
+// Supported roles for task assignments (from Staff Directory & RoleMaster)
+const STUDIO_MANAGEMENT_ROLES = ['Super Admin', 'Admin', 'Production Head', 'Project Manager'];
+const SUPPORTED_ASSIGNMENT_ROLES = [
+  'Artist',
+  'QC Artist',
+  'Team Lead',
+  'Lead',
+  'Production Head',
+  'Project Manager',
+  'Super Admin',
+  'Admin'
+];
+
 // Helper: Department compatibility check using REAL DepartmentMaster names
 // WorkflowStageMaster: Roto(1), Paint(2), Comp(3), CG(4)
 // DepartmentMaster (Active Production): Roto, Paint, Comp, CG
-function validateDepartmentCompatibility(stageName, deptName) {
+function validateDepartmentCompatibility(stageName, deptName, roleName) {
+  // Studio management roles oversee all pipeline stages
+  if (roleName && STUDIO_MANAGEMENT_ROLES.includes(roleName)) {
+    return { valid: true };
+  }
+
   const sName = (stageName || '').trim().toLowerCase();
   const dName = (deptName || '').trim().toLowerCase();
+
+  // Cross-department management departments
+  if (dName === 'production' || dName === 'administration' || !dName) {
+    if (roleName && !['artist', 'qc artist'].includes(roleName.toLowerCase())) {
+      return { valid: true };
+    }
+  }
 
   // Roto tasks → Roto dept
   if (sName === 'roto') {
     if (dName === 'roto') return { valid: true };
-    return { valid: false, message: `Cannot assign Roto task to artist in '${deptName}' department. Expected Roto department.` };
+    return { valid: false, message: `Cannot assign Roto task to user in '${deptName}' department. Expected Roto department.` };
   }
 
   // Paint tasks → Paint dept
   if (sName === 'paint') {
     if (dName === 'paint') return { valid: true };
-    return { valid: false, message: `Cannot assign Paint task to artist in '${deptName}' department. Expected Paint department.` };
+    return { valid: false, message: `Cannot assign Paint task to user in '${deptName}' department. Expected Paint department.` };
   }
 
   // Comp tasks → Comp dept
   if (sName === 'comp' || sName === 'compositing') {
     if (dName === 'comp') return { valid: true };
-    return { valid: false, message: `Cannot assign Comp task to artist in '${deptName}' department. Expected Comp department.` };
+    return { valid: false, message: `Cannot assign Comp task to user in '${deptName}' department. Expected Comp department.` };
   }
 
   // CG tasks → CG dept
   if (sName === 'cg') {
     if (dName === 'cg') return { valid: true };
-    return { valid: false, message: `Cannot assign CG task to artist in '${deptName}' department. Expected CG department.` };
+    return { valid: false, message: `Cannot assign CG task to user in '${deptName}' department. Expected CG department.` };
   }
 
   // Unknown stage — allow with a warning (don't block unknown stages)
@@ -105,6 +130,10 @@ async function assignTask(req, res) {
 
   if (isNaN(parsedUserId) || parsedUserId <= 0) {
     return res.status(400).json({ success: false, message: 'userId must be a valid positive number' });
+  }
+
+  if (parsedTargetHours <= 0) {
+    return res.status(400).json({ success: false, message: 'Target bid must be greater than 0' });
   }
 
   const assignedBy = req.user?.userId;
@@ -148,7 +177,7 @@ async function assignTask(req, res) {
     userReq.input('UserId', sql.BigInt, parsedUserId);
     const userResult = await userReq.query(`
       SELECT
-        u.UserId, u.FullName, u.RoleId, r.RoleName,
+        u.UserId, u.FullName, u.RoleId, r.RoleName, r.IsActive as RoleIsActive,
         u.HomeDepartmentId, d.DepartmentName, u.IsActive,
         u.HomeTeamId, tm.TeamName, tm.DepartmentId as TeamDepartmentId, tm.IsActive as TeamIsActive
       FROM UserMaster u
@@ -166,17 +195,22 @@ async function assignTask(req, res) {
     const artist = userResult.recordset[0];
     if (artist.IsActive === false) {
       await transaction.rollback();
-      return res.status(400).json({ success: false, message: 'Cannot assign task to an inactive artist' });
+      return res.status(400).json({ success: false, message: 'Cannot assign task to an inactive user' });
     }
 
-    // E: Verify Artist Role — must be 'Artist' or 'QC Artist' to receive task assignments
-    if (artist.RoleName !== 'Artist' && artist.RoleName !== 'QC Artist') {
+    // E: Verify User Role — must be an active supported role in the system
+    if (!artist.RoleName || !SUPPORTED_ASSIGNMENT_ROLES.includes(artist.RoleName)) {
       await transaction.rollback();
-      return res.status(400).json({ success: false, message: `User ${artist.FullName} does not have the Artist role (Role: ${artist.RoleName})` });
+      return res.status(400).json({ success: false, message: `User ${artist.FullName} has unsupported role (${artist.RoleName || 'None'}) for task assignments` });
     }
 
-    // F: Verify Department Compatibility
-    const deptCheck = validateDepartmentCompatibility(task.StageName, artist.DepartmentName);
+    if (artist.RoleIsActive === false) {
+      await transaction.rollback();
+      return res.status(400).json({ success: false, message: `Cannot assign task to user with inactive role (${artist.RoleName})` });
+    }
+
+    // F: Verify Department Compatibility (with role awareness)
+    const deptCheck = validateDepartmentCompatibility(task.StageName, artist.DepartmentName, artist.RoleName);
     if (!deptCheck.valid) {
       await transaction.rollback();
       return res.status(400).json({ success: false, message: deptCheck.message });
@@ -189,9 +223,9 @@ async function assignTask(req, res) {
         await transaction.rollback();
         return res.status(403).json({ success: false, message: `Forbidden: Leads can only assign tasks within their department (${leadDept.deptName})` });
       }
-      if (leadDept.deptId && Number(artist.HomeDepartmentId) !== Number(leadDept.deptId)) {
+      if (leadDept.deptId && Number(artist.HomeDepartmentId) !== Number(leadDept.deptId) && !STUDIO_MANAGEMENT_ROLES.includes(artist.RoleName)) {
         await transaction.rollback();
-        return res.status(403).json({ success: false, message: `Forbidden: Leads can only assign artists within their department (${leadDept.deptName})` });
+        return res.status(403).json({ success: false, message: `Forbidden: Leads can only assign users within their department (${leadDept.deptName})` });
       }
     }
 
@@ -206,9 +240,14 @@ async function assignTask(req, res) {
     const existingTargetHours = allocResult.recordset[0].totalTargetHours;
 
     // Check if new assignment exceeds the estimated task hours
+    const availableHours = Math.max(0, (task.EstimatedHours || 0) - existingTargetHours);
+    const availableBid = availableHours / 8;
     if ((existingTargetHours + parsedTargetHours) > ((task.EstimatedHours || 0) + 0.001)) {
       await transaction.rollback();
-      return res.status(400).json({ success: false, message: 'Requested allocation exceeds the remaining task bid' });
+      return res.status(400).json({
+        success: false,
+        message: `Requested allocation exceeds the available ${availableBid.toFixed(2)} Bid.`
+      });
     }
 
     // G: Verify Team Validation
@@ -344,13 +383,13 @@ async function assignTask(req, res) {
   }
 }
 
-// 1B. PUT /api/assignments/:taskId/target - Adjust Target Bid without changing assignment
+// 1B. PUT /api/assignments/:taskId/target - Adjust Target Bid or assign remaining bid
 async function adjustTarget(req, res) {
   const { taskId } = req.params;
   const { userId, targetBid, targetHours, remarks } = req.body || {};
 
   const parsedTaskId = parseInt(taskId, 10);
-  const parsedUserId = parseInt(userId, 10);
+  let parsedUserId = userId !== undefined && userId !== null ? parseInt(userId, 10) : NaN;
   const parsedTargetHours = targetBid !== undefined && targetBid !== null && !isNaN(parseFloat(targetBid))
     ? parseFloat(targetBid) * 8
     : (parseFloat(targetHours) || 0);
@@ -360,12 +399,8 @@ async function adjustTarget(req, res) {
     return res.status(400).json({ success: false, message: 'taskId must be a valid positive number' });
   }
 
-  if (isNaN(parsedUserId) || parsedUserId <= 0) {
-    return res.status(400).json({ success: false, message: 'userId is required and must be a valid positive number' });
-  }
-
-  if (parsedTargetHours < 0) {
-    return res.status(400).json({ success: false, message: 'Target hours cannot be negative' });
+  if (parsedTargetHours <= 0) {
+    return res.status(400).json({ success: false, message: 'Target bid must be greater than 0' });
   }
 
   const assignedBy = req.user?.userId;
@@ -385,8 +420,10 @@ async function adjustTarget(req, res) {
     const taskReq = new sql.Request(transaction);
     taskReq.input('TaskId', sql.BigInt, parsedTaskId);
     const taskResult = await taskReq.query(`
-      SELECT t.TaskID, t.TaskCode, t.EstimatedHours, t.DueDate, t.PriorityID, t.StatusID, t.IsActive, t.IsDeleted
+      SELECT t.TaskID, t.TaskCode, t.EstimatedHours, t.DueDate, t.PriorityID, t.StatusID, t.IsActive, t.IsDeleted,
+             t.WorkflowStageID, wsm.StageName
       FROM TaskMaster t
+      LEFT JOIN WorkflowStageMaster wsm ON t.WorkflowStageID = wsm.StageId
       WHERE t.TaskID = @TaskId
     `);
 
@@ -401,88 +438,205 @@ async function adjustTarget(req, res) {
       return res.status(400).json({ success: false, message: 'Cannot adjust target for an inactive or deleted task' });
     }
 
-    // Verify there is an active assignment for this specific user
+    // Query all existing assignments for this task
     const assignReq = new sql.Request(transaction);
     assignReq.input('TaskId', sql.BigInt, parsedTaskId);
-    assignReq.input('UserId', sql.BigInt, parsedUserId);
     const assignResult = await assignReq.query(`
-      SELECT AssignmentID, UserID, TargetHours
-      FROM TaskAssignment
-      WHERE TaskID = @TaskId AND UserID = @UserId
+      SELECT ta.AssignmentID, ta.UserID, ta.TargetHours, ta.StatusID, u.FullName
+      FROM TaskAssignment ta
+      LEFT JOIN UserMaster u ON ta.UserID = u.UserId
+      WHERE ta.TaskID = @TaskId
     `);
+    const existingAssignments = assignResult.recordset || [];
 
-    if (assignResult.recordset.length === 0) {
-      await transaction.rollback();
-      return res.status(400).json({ success: false, message: 'Cannot adjust target: Task is not currently assigned to this artist' });
+    // If userId not provided in request, resolve from single existing assignment
+    if (isNaN(parsedUserId) || parsedUserId <= 0) {
+      if (existingAssignments.length === 1) {
+        parsedUserId = existingAssignments[0].UserID;
+      } else if (existingAssignments.length === 0) {
+        await transaction.rollback();
+        return res.status(400).json({ success: false, message: 'userId is required for unassigned tasks' });
+      } else {
+        await transaction.rollback();
+        return res.status(400).json({ success: false, message: 'userId is required when a task has multiple assigned artists' });
+      }
     }
 
-    const currentAssignment = assignResult.recordset[0];
+    // Find if the target user already has an assignment on this task
+    const currentAssignment = existingAssignments.find(a => Number(a.UserID) === Number(parsedUserId));
 
-    // Check over-allocation
-    const allocReq = new sql.Request(transaction);
-    allocReq.input('TaskId', sql.BigInt, parsedTaskId);
-    allocReq.input('UserId', sql.BigInt, parsedUserId);
-    const allocResult = await allocReq.query(`
-      SELECT ISNULL(SUM(TargetHours), 0) AS otherTargetHours
-      FROM TaskAssignment
-      WHERE TaskID = @TaskId AND UserID != @UserId
-    `);
-    const otherTargetHours = allocResult.recordset[0].otherTargetHours;
+    // Calculate other assigned artists' total target hours
+    const otherTargetHours = existingAssignments
+      .filter(a => Number(a.UserID) !== Number(parsedUserId))
+      .reduce((sum, a) => sum + (Number(a.TargetHours) || 0), 0);
 
-    if ((otherTargetHours + parsedTargetHours) > (task.EstimatedHours || 0)) {
+    const availableHours = Math.max(0, (task.EstimatedHours || 0) - otherTargetHours);
+    const availableBid = availableHours / 8;
+    if ((otherTargetHours + parsedTargetHours) > ((task.EstimatedHours || 0) + 0.001)) {
       await transaction.rollback();
-      return res.status(400).json({ success: false, message: 'Requested allocation exceeds the remaining task bid' });
+      return res.status(400).json({
+        success: false,
+        message: `Requested allocation exceeds the available ${availableBid.toFixed(2)} Bid.`
+      });
     }
 
-    // Update TaskAssignment
-    const updateAssignReq = new sql.Request(transaction);
-    updateAssignReq.input('AssignmentID', sql.BigInt, currentAssignment.AssignmentID);
-    updateAssignReq.input('TargetHours', sql.Decimal(18, 2), parsedTargetHours);
-    updateAssignReq.input('Remarks', sql.VarChar(500), remarks || null);
+    if (currentAssignment) {
+      // 1. UPDATE EXISTING ASSIGNMENT
+      const updateAssignReq = new sql.Request(transaction);
+      updateAssignReq.input('AssignmentID', sql.BigInt, currentAssignment.AssignmentID);
+      updateAssignReq.input('TargetHours', sql.Decimal(18, 2), parsedTargetHours);
+      updateAssignReq.input('Remarks', sql.VarChar(500), remarks || null);
 
-    await updateAssignReq.query(`
-      UPDATE TaskAssignment
-      SET TargetHours = @TargetHours,
-          Remarks = ISNULL(@Remarks, Remarks)
-      WHERE AssignmentID = @AssignmentID
-    `);
+      await updateAssignReq.query(`
+        UPDATE TaskAssignment
+        SET TargetHours = @TargetHours,
+            Remarks = ISNULL(@Remarks, Remarks)
+        WHERE AssignmentID = @AssignmentID
+      `);
 
-    // Insert into TaskAssignmentHistory as 'Adjust Target'
-    const insertHistReq = new sql.Request(transaction);
-    insertHistReq.input('TaskId', sql.BigInt, parsedTaskId);
-    insertHistReq.input('AssignedToUserID', sql.BigInt, currentAssignment.UserID);
-    insertHistReq.input('AssignedByUserID', sql.BigInt, assignedBy);
-    insertHistReq.input('AssignmentType', sql.NVarChar(50), 'Adjust Target');
-    insertHistReq.input('DueDate', sql.DateTime, task.DueDate || null);
-    insertHistReq.input('EstimatedHours', sql.Decimal(18, 2), task.EstimatedHours || null);
-    insertHistReq.input('PriorityID', sql.BigInt, task.PriorityID || null);
-    insertHistReq.input('StatusID', sql.BigInt, task.StatusID);
-    insertHistReq.input('Remarks', sql.NVarChar(1000), remarks || `Target adjusted to ${parsedTargetBid} Bid`);
+      // Log TaskAssignmentHistory
+      const insertHistReq = new sql.Request(transaction);
+      insertHistReq.input('TaskId', sql.BigInt, parsedTaskId);
+      insertHistReq.input('AssignedToUserID', sql.BigInt, currentAssignment.UserID);
+      insertHistReq.input('AssignedByUserID', sql.BigInt, assignedBy);
+      insertHistReq.input('AssignmentType', sql.NVarChar(50), 'Adjust Target');
+      insertHistReq.input('DueDate', sql.DateTime, task.DueDate || null);
+      insertHistReq.input('EstimatedHours', sql.Decimal(18, 2), task.EstimatedHours || null);
+      insertHistReq.input('PriorityID', sql.BigInt, task.PriorityID || null);
+      insertHistReq.input('StatusID', sql.BigInt, task.StatusID);
+      insertHistReq.input('Remarks', sql.NVarChar(1000), remarks || `Target adjusted to ${parsedTargetBid.toFixed(2)} Bid`);
 
-    await insertHistReq.query(`
-      INSERT INTO TaskAssignmentHistory (
-        TaskID, AssignedToUserID, AssignedByUserID, AssignmentType,
-        AssignedDate, DueDate, EstimatedHours, PriorityID, StatusID, Remarks, CreatedOn
-      )
-      VALUES (
-        @TaskId, @AssignedToUserID, @AssignedByUserID, @AssignmentType,
-        GETDATE(), @DueDate, @EstimatedHours, @PriorityID, @StatusID, @Remarks, GETDATE()
-      )
-    `);
+      await insertHistReq.query(`
+        INSERT INTO TaskAssignmentHistory (
+          TaskID, AssignedToUserID, AssignedByUserID, AssignmentType,
+          AssignedDate, DueDate, EstimatedHours, PriorityID, StatusID, Remarks, CreatedOn
+        )
+        VALUES (
+          @TaskId, @AssignedToUserID, @AssignedByUserID, @AssignmentType,
+          GETDATE(), @DueDate, @EstimatedHours, @PriorityID, @StatusID, @Remarks, GETDATE()
+        )
+      `);
 
-    // Log History
-    await logTaskHistory(transaction, parsedTaskId, task.StatusID, task.StatusID, assignedBy, `Target allocation adjusted to ${parsedTargetBid} Bid (${parsedTargetHours}h)`);
+      // Log Task History
+      await logTaskHistory(transaction, parsedTaskId, task.StatusID, task.StatusID, assignedBy, `Target allocation for ${currentAssignment.FullName || 'artist'} adjusted to ${parsedTargetBid.toFixed(2)} Bid (${parsedTargetHours}h)`);
+
+    } else {
+      // 2. ASSIGN REMAINING ALLOCATION TO ANOTHER ELIGIBLE ARTIST
+      const artistReq = new sql.Request(transaction);
+      artistReq.input('UserId', sql.BigInt, parsedUserId);
+      const artistResult = await artistReq.query(`
+        SELECT u.UserId, u.FullName, u.Email, u.IsActive, u.HomeDepartmentId, u.HomeTeamId,
+               d.DepartmentName, rm.RoleName, rm.IsActive AS RoleIsActive
+        FROM UserMaster u
+        LEFT JOIN DepartmentMaster d ON u.HomeDepartmentId = d.DepartmentId
+        LEFT JOIN UserRole ur ON u.UserId = ur.UserId
+        LEFT JOIN RoleMaster rm ON ur.RoleId = rm.RoleId
+        WHERE u.UserId = @UserId
+      `);
+
+      if (artistResult.recordset.length === 0) {
+        await transaction.rollback();
+        return res.status(404).json({ success: false, message: `User not found with ID ${parsedUserId}` });
+      }
+
+      const artist = artistResult.recordset[0];
+      if (artist.IsActive === false) {
+        await transaction.rollback();
+        return res.status(400).json({ success: false, message: `Cannot assign task to inactive user (${artist.FullName})` });
+      }
+
+      if (!artist.RoleName || !SUPPORTED_ASSIGNMENT_ROLES.includes(artist.RoleName)) {
+        await transaction.rollback();
+        return res.status(400).json({ success: false, message: `User ${artist.FullName} has unsupported role (${artist.RoleName || 'None'}) for task assignments` });
+      }
+
+      if (artist.RoleIsActive === false) {
+        await transaction.rollback();
+        return res.status(400).json({ success: false, message: `Cannot assign task to user with inactive role (${artist.RoleName})` });
+      }
+
+      // Department compatibility
+      const deptCheck = validateDepartmentCompatibility(task.StageName, artist.DepartmentName, artist.RoleName);
+      if (!deptCheck.valid) {
+        await transaction.rollback();
+        return res.status(400).json({ success: false, message: deptCheck.message });
+      }
+
+      // Lead permissions
+      const leadDept = await getLeadDepartment(pool, req.user);
+      if (leadDept) {
+        if (leadDept.stageId && Number(task.WorkflowStageID) !== Number(leadDept.stageId)) {
+          await transaction.rollback();
+          return res.status(403).json({ success: false, message: `Forbidden: Leads can only assign tasks within their department (${leadDept.deptName})` });
+        }
+        if (leadDept.deptId && Number(artist.HomeDepartmentId) !== Number(leadDept.deptId) && !STUDIO_MANAGEMENT_ROLES.includes(artist.RoleName)) {
+          await transaction.rollback();
+          return res.status(403).json({ success: false, message: `Forbidden: Leads can only assign users within their department (${leadDept.deptName})` });
+        }
+      }
+
+      // Create new assignment
+      const insertAssignReq = new sql.Request(transaction);
+      insertAssignReq.input('TaskId', sql.BigInt, parsedTaskId);
+      insertAssignReq.input('UserId', sql.BigInt, parsedUserId);
+      insertAssignReq.input('AssignedBy', sql.BigInt, assignedBy);
+      insertAssignReq.input('StatusID', sql.BigInt, 1);
+      insertAssignReq.input('TargetHours', sql.Decimal(18, 2), parsedTargetHours);
+      insertAssignReq.input('Remarks', sql.VarChar(500), remarks || null);
+
+      await insertAssignReq.query(`
+        INSERT INTO TaskAssignment (TaskID, UserID, AssignedBy, AssignedDate, StatusID, TargetHours, Remarks)
+        VALUES (@TaskId, @UserId, @AssignedBy, GETDATE(), @StatusID, @TargetHours, @Remarks)
+      `);
+
+      // Update TaskMaster StatusID to Assigned (1) if unassigned
+      if (!task.StatusID || task.StatusID === 0) {
+        const updateTaskReq = new sql.Request(transaction);
+        updateTaskReq.input('TaskId', sql.BigInt, parsedTaskId);
+        await updateTaskReq.query(`UPDATE TaskMaster SET StatusID = 1 WHERE TaskID = @TaskId`);
+      }
+
+      // Log TaskAssignmentHistory
+      const insertHistReq = new sql.Request(transaction);
+      insertHistReq.input('TaskId', sql.BigInt, parsedTaskId);
+      insertHistReq.input('AssignedToUserID', sql.BigInt, parsedUserId);
+      insertHistReq.input('AssignedByUserID', sql.BigInt, assignedBy);
+      insertHistReq.input('AssignmentType', sql.NVarChar(50), 'Assign');
+      insertHistReq.input('DueDate', sql.DateTime, task.DueDate || null);
+      insertHistReq.input('EstimatedHours', sql.Decimal(18, 2), task.EstimatedHours || null);
+      insertHistReq.input('PriorityID', sql.BigInt, task.PriorityID || null);
+      insertHistReq.input('StatusID', sql.BigInt, 1);
+      insertHistReq.input('Remarks', sql.NVarChar(1000), remarks || `Assigned ${parsedTargetBid.toFixed(2)} Bid via Adjust Target`);
+
+      await insertHistReq.query(`
+        INSERT INTO TaskAssignmentHistory (
+          TaskID, AssignedToUserID, AssignedByUserID, AssignmentType,
+          AssignedDate, DueDate, EstimatedHours, PriorityID, StatusID, Remarks, CreatedOn
+        )
+        VALUES (
+          @TaskId, @AssignedToUserID, @AssignedByUserID, @AssignmentType,
+          GETDATE(), @DueDate, @EstimatedHours, @PriorityID, @StatusID, @Remarks, GETDATE()
+        )
+      `);
+
+      // Log Task History
+      await logTaskHistory(transaction, parsedTaskId, task.StatusID, 1, assignedBy, `Assigned to ${artist.FullName} with target ${parsedTargetBid.toFixed(2)} Bid (${parsedTargetHours}h) via Adjust Target`);
+
+      // Notification
+      await createNotification(transaction, parsedUserId, 'TASK_ASSIGNED', 'New Task Assignment', `You have been assigned to task ${task.TaskCode} with target ${parsedTargetBid.toFixed(2)} Bid.`, parsedTaskId);
+    }
 
     await transaction.commit();
 
     return res.json({
       success: true,
-      message: 'Target adjusted successfully',
+      message: currentAssignment ? 'Target adjusted successfully' : 'New assignment created successfully via Adjust Target',
       adjustment: {
         taskId: parsedTaskId,
-        userId: currentAssignment.UserID,
+        userId: parsedUserId,
         targetBid: parsedTargetBid,
-        targetHours: parsedTargetHours
+        targetHours: parsedTargetHours,
+        isNewAssignment: !currentAssignment
       }
     });
 
@@ -634,34 +788,51 @@ async function getEligibleArtists(req, res) {
 
     const usersResult = await pool.request().query(`
       SELECT
-        u.UserId, u.FullName, r.RoleName,
+        u.UserId, u.FullName, r.RoleName, r.IsActive as RoleIsActive,
         d.DepartmentName, d.DepartmentId,
         tm.TeamName, tm.DepartmentId as TeamDepartmentId, tm.IsActive as TeamIsActive,
         rm.FullName as ReportingManagerName
       FROM UserMaster u
-      LEFT JOIN RoleMaster r ON u.RoleId = r.RoleId
+      INNER JOIN RoleMaster r ON u.RoleId = r.RoleId
       LEFT JOIN DepartmentMaster d ON u.HomeDepartmentId = d.DepartmentId
       LEFT JOIN TeamMaster tm ON u.HomeTeamId = tm.TeamId
       LEFT JOIN UserMaster rm ON u.ReportingManagerId = rm.UserId
-      WHERE u.IsActive = 1 AND r.RoleName IN ('Artist', 'QC Artist')
+      WHERE u.IsActive = 1 AND r.IsActive = 1
+      ORDER BY r.RoleId ASC, u.FullName ASC
     `);
 
     const eligibleArtists = [];
     for (const artist of usersResult.recordset) {
-      const deptCheck = validateDepartmentCompatibility(task.StageName, artist.DepartmentName);
+      // 1. Must be included in SUPPORTED_ASSIGNMENT_ROLES
+      if (!artist.RoleName || !SUPPORTED_ASSIGNMENT_ROLES.includes(artist.RoleName)) {
+        continue;
+      }
+
+      // 2. Validate department compatibility with role awareness
+      const deptCheck = validateDepartmentCompatibility(task.StageName, artist.DepartmentName, artist.RoleName);
       if (!deptCheck.valid) continue;
+
+      // 3. If caller is a Lead, only show users in their department or studio management
+      if (leadDept && leadDept.deptId && artist.DepartmentId && Number(artist.DepartmentId) !== Number(leadDept.deptId) && !STUDIO_MANAGEMENT_ROLES.includes(artist.RoleName)) {
+        continue;
+      }
 
       if (artist.TeamName) {
         if (artist.TeamIsActive === false) continue;
-        if (String(artist.TeamDepartmentId) !== String(artist.DepartmentId)) continue;
+        if (artist.DepartmentId && String(artist.TeamDepartmentId) !== String(artist.DepartmentId)) continue;
       }
 
       eligibleArtists.push({
         UserId: artist.UserId,
+        userId: artist.UserId,
         FullName: artist.FullName,
+        fullName: artist.FullName,
         RoleName: artist.RoleName,
+        roleName: artist.RoleName,
         DepartmentName: artist.DepartmentName,
+        departmentName: artist.DepartmentName,
         TeamName: artist.TeamName,
+        teamName: artist.TeamName,
         ReportingManagerName: artist.ReportingManagerName,
         compatible: true
       });
@@ -1013,7 +1184,7 @@ async function reassignRemainingBid(req, res) {
     const existingTargetHours = allocResult.recordset[0].totalTargetHours;
 
     // Requested reassignment would cause total TargetHours to exceed TaskMaster.EstimatedHours
-    if ((existingTargetHours + remainingHours) > (origAssign.EstimatedHours || 0)) {
+    if ((existingTargetHours + remainingHours) > ((origAssign.EstimatedHours || 0) + 0.001)) {
       await transaction.rollback();
       return res.status(400).json({ success: false, message: 'Requested reassignment would cause TaskAssignment total TargetHours to exceed TaskMaster.EstimatedHours' });
     }

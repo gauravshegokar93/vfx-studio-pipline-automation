@@ -87,6 +87,7 @@ export default function TaskDetailPage() {
   const navigationContext = taskNavigationContext(useSearchParams());
   const { toast } = useToast();
   const { role: authRole, user: authUser } = useAuth();
+  const canViewEstimatedBid = !['Artist', 'QC Artist'].includes(authRole || '');
 
   const [task, setTask] = useState<TaskItem | null>(null);
   const [summary, setSummary] = useState<TaskTimeSummary | null>(null);
@@ -180,9 +181,9 @@ export default function TaskDetailPage() {
     : 0;
 
   const currentActualWorkedHours = Math.max(0, closedWorkedHours + liveActiveHours);
-  let baseAllocationHours = summary?.targetHours || summary?.estimatedHours || task?.targetHours || task?.estimatedHours || 0;
+  let baseAllocationHours = summary?.targetHours || task?.targetHours || (canViewEstimatedBid ? (summary?.estimatedHours || task?.estimatedHours || 0) : 0);
 
-  if (authRole === 'Artist' && task?.assignmentsJson) {
+  if ((authRole === 'Artist' || authRole === 'QC Artist') && task?.assignmentsJson) {
     try {
       const assignments = typeof task.assignmentsJson === 'string' ? JSON.parse(task.assignmentsJson) : task.assignmentsJson;
       if (Array.isArray(assignments)) {
@@ -213,13 +214,13 @@ export default function TaskDetailPage() {
   const handleStopTimer = async () => {
     if (!task) return;
     setTimerActionLoading(true);
-    const res = await taskService.stopWorkSession(task.taskId);
+    const res = await taskService.stopWorkSession(task.taskId, summary?.activeSession?.timeLogId);
     setTimerActionLoading(false);
 
     if (res.success) {
       const hrs = res.timeLog?.hoursWorked || 0;
       toast({ title: 'Work Session Stopped', description: `Recorded ${hrs} hrs of work time.` });
-      fetchTaskDetails();
+      await fetchTaskDetails();
     } else {
       toast({ title: 'Timer Error', description: res.message || 'Failed to stop timer', variant: 'destructive' });
     }
@@ -365,6 +366,17 @@ export default function TaskDetailPage() {
                   <Badge variant="outline" className="text-emerald-400 border-emerald-500/30 gap-1.5 text-sm py-2 px-4 font-semibold">
                     <Lock className="w-4 h-4" /> Locked (Completed)
                   </Badge>
+                  {hasActiveSession && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={handleStopTimer}
+                      disabled={timerActionLoading}
+                      className="border-amber-500 text-amber-400 hover:bg-amber-500/20 gap-1 ml-2 font-semibold"
+                    >
+                      <Pause className="w-4 h-4" /> Stop Running Session
+                    </Button>
+                  )}
                   {['Super Admin', 'Production Head', 'Team Lead'].includes(authRole || '') && (
                     <Button
                       onClick={handleClientRevision}
@@ -376,9 +388,22 @@ export default function TaskDetailPage() {
                   )}
                 </>
               ) : isReview ? (
-                <Badge variant="outline" className="text-amber-400 border-amber-500/30 gap-1.5 text-sm py-2 px-4 font-semibold animate-pulse">
-                  <Clock className="w-4 h-4 animate-spin" /> Under Review
-                </Badge>
+                <>
+                  <Badge variant="outline" className="text-amber-400 border-amber-500/30 gap-1.5 text-sm py-2 px-4 font-semibold animate-pulse">
+                    <Clock className="w-4 h-4 animate-spin" /> Under Review
+                  </Badge>
+                  {hasActiveSession && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={handleStopTimer}
+                      disabled={timerActionLoading}
+                      className="border-amber-500 text-amber-400 hover:bg-amber-500/20 gap-1 ml-2 font-semibold"
+                    >
+                      <Pause className="w-4 h-4" /> Stop Running Session
+                    </Button>
+                  )}
+                </>
               ) : (
                 <>
                   {hasActiveSession ? (
@@ -499,6 +524,31 @@ export default function TaskDetailPage() {
             </div>
           </div>
 
+          {(isCompleted || isReview) && hasActiveSession && (
+            <div className="bg-amber-500/10 border border-amber-500/30 rounded-lg p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 animate-fade-in-up-sm">
+              <div className="flex items-center gap-3">
+                <AlertCircle className="w-5 h-5 text-amber-400 flex-shrink-0" />
+                <div>
+                  <p className="text-sm font-semibold text-amber-300">
+                    Active Session Notice: Task is {isCompleted ? 'Completed' : 'Under Review'} with an open work timer
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    An active timer session is currently recorded ({summary?.activeSession?.startTime ? formatTime12Hour(summary.activeSession.startTime) : 'Active'}). You can stop and close this session to finalize time tracking.
+                  </p>
+                </div>
+              </div>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={handleStopTimer}
+                disabled={timerActionLoading}
+                className="border-amber-500 text-amber-400 hover:bg-amber-500/20 gap-1 shrink-0 font-semibold"
+              >
+                <Pause className="w-4 h-4" /> Stop & Finalize Session
+              </Button>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
             <Card className="bg-card border-none col-span-1">
               <CardHeader><CardTitle className="text-sm uppercase tracking-widest text-muted-foreground">Meta Data</CardTitle></CardHeader>
@@ -512,8 +562,14 @@ export default function TaskDetailPage() {
                   <div>
                     <p className="text-[10px] text-muted-foreground uppercase font-bold">Status</p>
                     <p className="text-white text-sm font-semibold flex items-center gap-1.5">
-                      {hasActiveSession && <span className="w-2 h-2 rounded-full bg-amber-400 animate-ping" />}
-                      {hasActiveSession ? 'In Progress (Active Session)' : (task.status || 'Unassigned')}
+                      {!isCompleted && !isReview && hasActiveSession && <span className="w-2 h-2 rounded-full bg-amber-400 animate-ping" />}
+                      {isCompleted
+                        ? 'Completed'
+                        : isReview
+                        ? 'Review'
+                        : hasActiveSession
+                        ? 'In Progress (Active Session)'
+                        : (task.status || 'Unassigned')}
                     </p>
                   </div>
                 </div>
@@ -557,19 +613,21 @@ export default function TaskDetailPage() {
             {/* Auto-Calculated Production Analytics Banner */}
             <Card className="bg-card border-none col-span-3">
               <CardHeader><CardTitle className="text-sm uppercase tracking-widest text-muted-foreground">Auto-Calculated Production Analytics</CardTitle></CardHeader>
-              <CardContent className="grid grid-cols-2 md:grid-cols-4 gap-6">
+              <CardContent className={cn("grid gap-6", canViewEstimatedBid ? "grid-cols-2 md:grid-cols-4" : "grid-cols-1 md:grid-cols-3")}>
+                {canViewEstimatedBid && (
+                  <div>
+                    <p className="text-xs text-muted-foreground mb-1 uppercase font-bold">Original Bid</p>
+                    <p className="text-3xl font-headline text-white">{estimatedBid.toFixed(2)} Bid</p>
+                    <p className="text-xs text-muted-foreground">{task.estimatedHours ?? 0} hrs (Planning)</p>
+                  </div>
+                )}
                 <div>
-                  <p className="text-xs text-muted-foreground mb-1 uppercase font-bold">Estimated Bid</p>
-                  <p className="text-3xl font-headline text-white">{estimatedBid.toFixed(2)} Bid</p>
-                  <p className="text-xs text-muted-foreground">{task.estimatedHours} hrs (Planning)</p>
-                </div>
-                <div>
-                  <p className="text-xs text-muted-foreground mb-1 uppercase font-bold">Target Allocation</p>
+                  <p className="text-xs text-muted-foreground mb-1 uppercase font-bold">Assigned Bid</p>
                   <p className="text-3xl font-headline text-white">{targetBid.toFixed(2)} Bid</p>
                   <p className="text-xs text-muted-foreground">{summary?.targetHours ?? task.targetHours ?? 0} hrs (Assigned)</p>
                 </div>
                 <div>
-                  <p className="text-xs text-muted-foreground mb-1 uppercase font-bold">Actual Logged</p>
+                  <p className="text-xs text-muted-foreground mb-1 uppercase font-bold">Utilized Bid</p>
                   <p className="text-3xl font-headline text-crimson">{currentActualWorkedHours.toFixed(1)} hrs</p>
                   <p className="text-xs text-muted-foreground">{formatDurationDisplay(currentActualWorkedHours)} ({summary?.sessionCount || logs.length} sessions)</p>
                 </div>

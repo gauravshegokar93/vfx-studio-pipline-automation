@@ -17,8 +17,8 @@ export interface TaskItem {
   stageName?: string;
   stage?: string;
   departmentName?: string;
-  estimatedHours: number;
-  estimatedBid?: number;
+  estimatedHours: number | null;
+  estimatedBid?: number | null;
   targetHours?: number;
   targetBid?: number;
   actualHours?: number;
@@ -147,8 +147,8 @@ export interface OverdueTaskItem {
   dueDate: string;
   assignedArtist?: string | null;
   assignedArtistId?: number | null;
-  estimatedHours: number;
-  estimatedBid: number;
+  estimatedHours: number | null;
+  estimatedBid: number | null;
   targetHours?: number;
   targetBid?: number;
   actualHours?: number;
@@ -192,8 +192,8 @@ export interface ActiveSessionInfo {
 export interface TaskTimeSummary {
   success: boolean;
   taskId: number;
-  estimatedHours: number;
-  estimatedBid: number;
+  estimatedHours: number | null;
+  estimatedBid: number | null;
   targetHours: number;
   targetBid: number;
   actualWorkedHours: number;
@@ -397,9 +397,13 @@ export const taskService = {
     }
   },
 
-  stopWorkSession: async (taskId: number | string): Promise<{ success: boolean; error?: string; message?: string; timeLog?: any }> => {
+  stopWorkSession: async (taskId: number | string, timeLogId?: number | string): Promise<{ success: boolean; error?: string; message?: string; timeLog?: any }> => {
     try {
-      const res = await apiClient.post('/time-logs/stop', { taskId: Number(taskId) });
+      const payload: { taskId: number; timeLogId?: number } = { taskId: Number(taskId) };
+      if (timeLogId !== undefined && timeLogId !== null && !isNaN(Number(timeLogId))) {
+        payload.timeLogId = Number(timeLogId);
+      }
+      const res = await apiClient.post('/time-logs/stop', payload);
       return { success: true, message: res.data.message, timeLog: res.data.timeLog };
     } catch (err: any) {
       const error = err.response?.data?.error || 'STOP_FAILED';
@@ -554,8 +558,8 @@ export interface TaskReviewQueueItem {
   taskId: number;
   taskCode: string;
   taskName: string;
-  estimatedHours: number;
-  estimatedBid: number;
+  estimatedHours: number | null;
+  estimatedBid: number | null;
   targetHours: number;
   targetBid: number;
   statusId: number;

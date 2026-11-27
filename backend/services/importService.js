@@ -70,34 +70,149 @@ function normalizeHeader(key) {
     }
 }
 
+function isValidCalendarDate(y, m, d) {
+    if (typeof y !== 'number' || typeof m !== 'number' || typeof d !== 'number') return false;
+    if (isNaN(y) || isNaN(m) || isNaN(d)) return false;
+    if (y < 1900 || y > 2100) return false;
+    if (m < 1 || m > 12) return false;
+    if (d < 1 || d > 31) return false;
+
+    // Use Date.UTC to verify that year, month, and day did not roll over
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return dt.getUTCFullYear() === y && (dt.getUTCMonth() + 1) === m && dt.getUTCDate() === d;
+}
+
 function parseDate(value) {
-    if (!value) return null;
+    if (value === undefined || value === null || value === '') return null;
+    if (value instanceof Date) {
+        if (isNaN(value.getTime())) return null;
+        const y = value.getUTCFullYear();
+        const m = value.getUTCMonth() + 1;
+        const d = value.getUTCDate();
+        if (!isValidCalendarDate(y, m, d)) return null;
+        return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
     if (typeof value === 'number') {
-        const parsed = xlsx.SSF.parse_date_code(value);
-        if (parsed) return `${parsed.y}-${String(parsed.m).padStart(2, '0')}-${String(parsed.d).padStart(2, '0')}`;
+        try {
+            const parsed = xlsx.SSF.parse_date_code(value);
+            if (parsed && parsed.y && parsed.m && parsed.d) {
+                if (!isValidCalendarDate(parsed.y, parsed.m, parsed.d)) return null;
+                return `${parsed.y}-${String(parsed.m).padStart(2, '0')}-${String(parsed.d).padStart(2, '0')}`;
+            }
+        } catch {
+            return null;
+        }
     }
     if (typeof value === 'string') {
-        return value.trim();
+        const clean = value.trim();
+        if (!clean || /^(tbd|n\/?a|none|null|-)$/i.test(clean)) return null;
+
+        // YYYY-MM-DD or YYYY/MM/DD
+        const ymd = clean.match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})$/);
+        if (ymd) {
+            const y = parseInt(ymd[1], 10);
+            const m = parseInt(ymd[2], 10);
+            const d = parseInt(ymd[3], 10);
+            if (!isValidCalendarDate(y, m, d)) return null;
+            return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+        }
+
+        // DD/MM/YYYY or DD-MM-YYYY
+        const dmy = clean.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+        if (dmy) {
+            const d = parseInt(dmy[1], 10);
+            const m = parseInt(dmy[2], 10);
+            const y = parseInt(dmy[3], 10);
+            if (!isValidCalendarDate(y, m, d)) return null;
+            return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+        }
+
+        // ISO format (YYYY-MM-DDTHH:mm:ss...)
+        if (clean.includes('T')) {
+            const dObj = new Date(clean);
+            if (!isNaN(dObj.getTime())) {
+                const y = dObj.getUTCFullYear();
+                const m = dObj.getUTCMonth() + 1;
+                const d = dObj.getUTCDate();
+                if (isValidCalendarDate(y, m, d)) {
+                    return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+                }
+            }
+        }
     }
-    return value;
+    return null;
+}
+
+function toSafeString(val, maxLength) {
+    if (val === undefined || val === null) return null;
+    const s = String(val).trim();
+    if (s === '') return null;
+    return maxLength ? s.substring(0, maxLength) : s;
+}
+
+function toSafeInt(val, rowNumber = null, columnName = null) {
+    if (val === undefined || val === null || String(val).trim() === '') return null;
+    const cleanStr = String(val).replace(/,/g, '').trim();
+    const n = parseInt(cleanStr, 10);
+    if (isNaN(n) || !/^-?\d+$/.test(cleanStr)) {
+        const rowText = rowNumber ? `Row ${rowNumber}: ` : '';
+        const colText = columnName ? `column '${columnName}'` : 'column';
+        throw new Error(`${rowText}Invalid integer value in ${colText} (${JSON.stringify(val)})`);
+    }
+    return n;
+}
+
+function toSafeDecimal(val, rowNumber = null, columnName = null, defaultVal = 0) {
+    let row = null;
+    let col = null;
+    let fallback = defaultVal;
+
+    if (typeof columnName === 'string') {
+        row = rowNumber;
+        col = columnName;
+        fallback = typeof defaultVal === 'number' ? defaultVal : 0;
+    } else if (typeof rowNumber === 'number' && typeof columnName !== 'string') {
+        fallback = rowNumber;
+    }
+
+    if (val === undefined || val === null || String(val).trim() === '') {
+        return fallback;
+    }
+
+    const cleanStr = String(val).replace(/,/g, '').trim();
+    const num = Number(cleanStr);
+
+    if (isNaN(num) || !isFinite(num)) {
+        const rowPrefix = row ? `Row ${row}: ` : '';
+        const colText = col ? `column '${col}'` : 'bid column';
+        throw new Error(`${rowPrefix}Invalid numeric value in ${colText} (${JSON.stringify(val)})`);
+    }
+
+    return Number(num.toFixed(2));
 }
 
 function runValidations(row) {
     let isValid = true;
     let messages = [];
 
+    // Checked for date errors flagged during parsing
+    if (row._dateErrors && row._dateErrors.length > 0) {
+        isValid = false;
+        messages.push(...row._dateErrors);
+    }
+
     // Required Fields Check
-    if (!row.Project) {
+    if (!row.Project || String(row.Project).trim() === '') {
         isValid = false;
-        messages.push('Missing Project.');
+        messages.push(`Row ${row.RowNumber}: Missing required column 'Project'`);
     }
-    if (!row.ShotName) {
+    if (!row.ShotName || String(row.ShotName).trim() === '') {
         isValid = false;
-        messages.push('Missing Shot.');
+        messages.push(`Row ${row.RowNumber}: Missing required column 'Shot Name'`);
     }
-    if (!row.Department) {
+    if (!row.Department || String(row.Department).trim() === '') {
         isValid = false;
-        messages.push('Missing Department.');
+        messages.push(`Row ${row.RowNumber}: Missing required column 'Department'`);
     }
 
     // Frame Range Parsing: ONLY if HeadIn & TailOut are completely missing and FrameRange has a range string
@@ -119,41 +234,86 @@ function runValidations(row) {
         row.FrameRange = row.FrameRange.toString();
     }
 
-    // Numeric & Negative Validation
-    const numericFields = ['RotoBid', 'PaintBid', 'CompBid', 'CGBid', 'TotalBid', 'HeadIn', 'TailOut'];
-    numericFields.forEach(field => {
-        if (row[field] !== undefined && row[field] !== null && row[field] !== '') {
-            const num = Number(row[field]);
-            if (isNaN(num)) {
+    // Bid Fields Validation via toSafeDecimal (empty defaults to 0, malformed raises validation error)
+    const bidFields = [
+        { name: 'RotoBid', label: 'Roto Bid' },
+        { name: 'PaintBid', label: 'Paint Bid' },
+        { name: 'CompBid', label: 'Comp Bid' },
+        { name: 'CGBid', label: 'CG Bid' }
+    ];
+
+    bidFields.forEach(({ name, label }) => {
+        try {
+            const dec = toSafeDecimal(row[name], row.RowNumber, label, 0);
+            if (dec !== null && dec < 0) {
                 isValid = false;
-                messages.push(`Invalid numeric value for ${field}.`);
-            } else if (num < 0) {
-                isValid = false;
-                messages.push(`Negative hours for ${field}.`);
+                messages.push(`Row ${row.RowNumber}: Negative value in column '${label}' (${dec})`);
             } else {
-                row[field] = num; // normalize to number
+                row[name] = dec;
             }
-        } else {
-            // Default hour fields to 0 if null or empty, except HeadIn/TailOut and TotalBid
-            if (['RotoBid', 'PaintBid', 'CompBid', 'CGBid'].includes(field)) {
-                row[field] = 0;
+        } catch (err) {
+            isValid = false;
+            messages.push(err.message);
+            row[name] = null;
+        }
+    });
+
+    // Total Bid handling
+    let totalBidProvided = false;
+    if (row.TotalBid !== undefined && row.TotalBid !== null && String(row.TotalBid).trim() !== '') {
+        totalBidProvided = true;
+        try {
+            const totalDec = toSafeDecimal(row.TotalBid, row.RowNumber, 'Total Bid', 0);
+            if (totalDec !== null && totalDec < 0) {
+                isValid = false;
+                messages.push(`Row ${row.RowNumber}: Negative value in column 'Total Bid' (${totalDec})`);
+            } else {
+                row.TotalBid = totalDec;
+            }
+        } catch (err) {
+            isValid = false;
+            messages.push(err.message);
+            row.TotalBid = null;
+        }
+    }
+
+    // Integer fields (HeadIn, TailOut)
+    const intFields = [
+        { name: 'HeadIn', label: 'Head In' },
+        { name: 'TailOut', label: 'Tail Out' }
+    ];
+    intFields.forEach(({ name, label }) => {
+        if (row[name] !== undefined && row[name] !== null && row[name] !== '') {
+            try {
+                const intVal = toSafeInt(row[name], row.RowNumber, label);
+                if (intVal < 0) {
+                    isValid = false;
+                    messages.push(`Row ${row.RowNumber}: Negative value in column '${label}' (${intVal})`);
+                } else {
+                    row[name] = intVal;
+                }
+            } catch (err) {
+                isValid = false;
+                messages.push(err.message);
+                row[name] = null;
             }
         }
     });
 
-    // Total Validation
+    // Total Validation (tolerant to floating point rounding)
     const roto = Number(row.RotoBid) || 0;
     const paint = Number(row.PaintBid) || 0;
     const comp = Number(row.CompBid) || 0;
     const cg = Number(row.CGBid) || 0;
-    const expectedTotal = roto + paint + comp + cg;
+    const expectedTotal = Number((roto + paint + comp + cg).toFixed(2));
 
-    if (row.TotalBid !== undefined && row.TotalBid !== null && row.TotalBid !== '') {
-        if (Number(row.TotalBid) !== expectedTotal) {
+    if (totalBidProvided && row.TotalBid !== null && row.TotalBid !== undefined) {
+        const actualTotal = Number(Number(row.TotalBid).toFixed(2));
+        if (Math.abs(actualTotal - expectedTotal) > 0.01) {
             isValid = false;
-            messages.push(`Total hours mismatch. Expected ${expectedTotal}, but got ${row.TotalBid}.`);
+            messages.push(`Row ${row.RowNumber}: Total Bid mismatch. Expected ${expectedTotal}, but got ${actualTotal}`);
         }
-    } else {
+    } else if (!totalBidProvided) {
         // If no TotalBid provided in Excel, set it to expected total
         row.TotalBid = expectedTotal;
     }
@@ -191,10 +351,41 @@ exports.processUpload = async (file, userId, projectId = null) => {
         if (!row.ShotName && row.Shot) row.ShotName = row.Shot;
         if (!row.Episode && row.Reel) row.Episode = row.Reel;
 
+        // Skip completely blank rows
+        const hasAnyData = row.ShotName || row.Project || row.Department || row.Episode || 
+                           row.SOW || row.Notes || row.Batch || row.Vendor || 
+                           row.RotoBid || row.PaintBid || row.CompBid || row.CGBid;
+        if (!hasAnyData) {
+            return;
+        }
+
+        const rawStartDate = row.StartDate;
+        const rawETA = row.ETA;
+        const rawClientETA = row.ClientETA;
+        const rawDeliveryDate = row.DeliveryDate;
+
         row.StartDate = parseDate(row.StartDate);
         row.ETA = parseDate(row.ETA);
         row.ClientETA = parseDate(row.ClientETA);
         row.DeliveryDate = parseDate(row.DeliveryDate);
+
+        // Check if impossible dates or invalid date formats were rejected
+        const dateChecks = [
+            { raw: rawStartDate, parsed: row.StartDate, label: 'Start Date' },
+            { raw: rawETA, parsed: row.ETA, label: 'ETA' },
+            { raw: rawClientETA, parsed: row.ClientETA, label: 'Client ETA' },
+            { raw: rawDeliveryDate, parsed: row.DeliveryDate, label: 'Delivery Date' }
+        ];
+
+        dateChecks.forEach(({ raw, parsed, label }) => {
+            if (raw !== undefined && raw !== null && String(raw).trim() !== '' && !parsed) {
+                const clean = String(raw).trim();
+                if (!/^(tbd|n\/?a|none|null|-)$/i.test(clean)) {
+                    row._dateErrors = row._dateErrors || [];
+                    row._dateErrors.push(`Row ${row.RowNumber}: Invalid calendar date in column '${label}' (${JSON.stringify(raw)})`);
+                }
+            }
+        });
 
         // Ensure SOW and Notes fallback
         if (!row.VFXWorkDescription && row.SOW) {
@@ -208,7 +399,7 @@ exports.processUpload = async (file, userId, projectId = null) => {
         if (duplicateKey !== '__') {
             if (shotSet.has(duplicateKey)) {
                 validation.status = 'INVALID';
-                validation.message += (validation.message ? ' | ' : '') + `Duplicate Shot in Project/Reel.`;
+                validation.message += (validation.message ? ' | ' : '') + `Row ${row.RowNumber}: Duplicate Shot in Project/Reel (${row.ShotName})`;
             } else {
                 shotSet.add(duplicateKey);
             }
@@ -222,6 +413,10 @@ exports.processUpload = async (file, userId, projectId = null) => {
 
         rowsToInsert.push(row);
     });
+
+    if (rowsToInsert.length === 0) {
+        throw new Error("Uploaded Excel file contains no valid data rows.");
+    }
 
     const pool = await sql.connect(config);
     const transaction = new sql.Transaction(pool);
@@ -257,32 +452,32 @@ exports.processUpload = async (file, userId, projectId = null) => {
             await transaction.request()
                 .input('ImportBatchID', sql.BigInt, importBatchId)
                 .input('RowNumber', sql.Int, row.RowNumber)
-                .input('ClientShotName', sql.NVarChar, row.ClientShotName || row.ShotName || null)
-                .input('ShotName', sql.NVarChar, row.ShotName || null)
-                .input('ShotType', sql.NVarChar, row.ShotType || null)
-                .input('Episode', sql.NVarChar, row.Episode || null)
-                .input('FrameRange', sql.NVarChar, row.FrameRange || null)
-                .input('HeadIn', sql.Int, row.HeadIn !== undefined && row.HeadIn !== null ? row.HeadIn : null)
-                .input('TailOut', sql.Int, row.TailOut !== undefined && row.TailOut !== null ? row.TailOut : null)
-                .input('CutSummary', sql.NVarChar, row.CutSummary || row.Notes || null)
-                .input('VFXWorkDescription', sql.NVarChar, row.VFXWorkDescription || row.SOW || null)
-                .input('Complexity', sql.NVarChar, row.Complexity || null)
-                .input('RotoBid', sql.Decimal, row.RotoBid !== undefined ? row.RotoBid : null)
-                .input('PaintBid', sql.Decimal, row.PaintBid !== undefined ? row.PaintBid : null)
-                .input('CompBid', sql.Decimal, row.CompBid !== undefined ? row.CompBid : null)
-                .input('CGBid', sql.Decimal, row.CGBid !== undefined ? row.CGBid : null)
-                .input('TotalBid', sql.Decimal, row.TotalBid !== undefined ? row.TotalBid : null)
-                .input('Project', sql.NVarChar, row.Project || null)
-                .input('Batch', sql.NVarChar, row.Batch !== undefined && row.Batch !== null ? String(row.Batch) : null)
-                .input('Department', sql.NVarChar, row.Department || null)
-                .input('SOW', sql.NVarChar, row.SOW || null)
-                .input('Notes', sql.NVarChar, row.Notes || null)
-                .input('Vendor', sql.NVarChar, row.Vendor || null)
-                .input('ETA', sql.NVarChar, row.ETA ? String(row.ETA) : null)
-                .input('Status', sql.NVarChar, row.Status || null)
-                .input('ThumbnailPath', sql.NVarChar, row.ThumbnailPath || null)
-                .input('ValidationStatus', sql.NVarChar, row.ValidationStatus)
-                .input('ValidationMessage', sql.NVarChar, row.ValidationMessage)
+                .input('ClientShotName', sql.NVarChar, toSafeString(row.ClientShotName || row.ShotName, 255))
+                .input('ShotName', sql.NVarChar, toSafeString(row.ShotName, 255))
+                .input('ShotType', sql.NVarChar, toSafeString(row.ShotType, 100))
+                .input('Episode', sql.NVarChar, toSafeString(row.Episode, 100))
+                .input('FrameRange', sql.NVarChar, toSafeString(row.FrameRange, 100))
+                .input('HeadIn', sql.Int, toSafeInt(row.HeadIn))
+                .input('TailOut', sql.Int, toSafeInt(row.TailOut))
+                .input('CutSummary', sql.NVarChar, toSafeString(row.CutSummary || row.Notes))
+                .input('VFXWorkDescription', sql.NVarChar, toSafeString(row.VFXWorkDescription || row.SOW))
+                .input('Complexity', sql.NVarChar, toSafeString(row.Complexity, 50))
+                .input('RotoBid', sql.Decimal(18, 2), toSafeDecimal(row.RotoBid))
+                .input('PaintBid', sql.Decimal(18, 2), toSafeDecimal(row.PaintBid))
+                .input('CompBid', sql.Decimal(18, 2), toSafeDecimal(row.CompBid))
+                .input('CGBid', sql.Decimal(18, 2), toSafeDecimal(row.CGBid))
+                .input('TotalBid', sql.Decimal(18, 2), toSafeDecimal(row.TotalBid))
+                .input('Project', sql.NVarChar, toSafeString(row.Project, 255))
+                .input('Batch', sql.NVarChar, toSafeString(row.Batch, 255))
+                .input('Department', sql.NVarChar, toSafeString(row.Department, 255))
+                .input('SOW', sql.NVarChar, toSafeString(row.SOW))
+                .input('Notes', sql.NVarChar, toSafeString(row.Notes))
+                .input('Vendor', sql.NVarChar, toSafeString(row.Vendor, 255))
+                .input('ETA', sql.Date, row.ETA ? new Date(row.ETA) : null)
+                .input('Status', sql.NVarChar, toSafeString(row.Status, 100))
+                .input('ThumbnailPath', sql.NVarChar, toSafeString(row.ThumbnailPath, 500))
+                .input('ValidationStatus', sql.NVarChar, toSafeString(row.ValidationStatus, 50))
+                .input('ValidationMessage', sql.NVarChar, toSafeString(row.ValidationMessage))
                 .input('CreatedDate', sql.DateTime2, new Date())
                 .query(`
                     INSERT INTO ImportBatchRow (
@@ -358,7 +553,9 @@ exports.updateRow = async (rowId, updates) => {
             SELECT * FROM ImportBatchRow WITH (UPDLOCK, HOLDLOCK) WHERE BatchRowID = @RowID
         `);
         if (!currentRowRes.recordset || currentRowRes.recordset.length === 0) {
-            throw new Error(`ImportBatchRow with ID ${rowId} not found.`);
+            const err = new Error(`ImportBatchRow with ID ${rowId} not found.`);
+            err.statusCode = 404;
+            throw err;
         }
         const currentRow = currentRowRes.recordset[0];
 
@@ -376,21 +573,55 @@ exports.updateRow = async (rowId, updates) => {
         const vendor = safeVal(updates.Vendor, currentRow.Vendor);
         const complexity = safeVal(updates.Complexity, currentRow.Complexity);
         const status = safeVal(updates.Status, currentRow.Status);
-        const eta = safeVal(updates.ETA, currentRow.ETA);
+
+        // Date handling for ETA: strictly validate using parseDate()
+        let finalEta = null;
+        if (updates.ETA !== undefined) {
+            if (updates.ETA === null || String(updates.ETA).trim() === '') {
+                finalEta = null; // explicit clear
+            } else {
+                const parsed = parseDate(updates.ETA);
+                if (!parsed) {
+                    const err = new Error(`Invalid calendar date for ETA: "${updates.ETA}". Please provide a valid calendar date in DD/MM/YYYY or YYYY-MM-DD format.`);
+                    err.statusCode = 400;
+                    throw err;
+                }
+                finalEta = parsed;
+            }
+        } else {
+            finalEta = parseDate(currentRow.ETA);
+        }
 
         // Numeric Bids
-        const rotoBid = updates.RotoBid !== undefined ? (Number(updates.RotoBid) || 0) : (Number(currentRow.RotoBid) || 0);
-        const paintBid = updates.PaintBid !== undefined ? (Number(updates.PaintBid) || 0) : (Number(currentRow.PaintBid) || 0);
-        const compBid = updates.CompBid !== undefined ? (Number(updates.CompBid) || 0) : (Number(currentRow.CompBid) || 0);
-        const cgBid = updates.CGBid !== undefined ? (Number(updates.CGBid) || 0) : (Number(currentRow.CGBid) || 0);
+        let rotoBid, paintBid, compBid, cgBid;
+        try {
+            rotoBid = updates.RotoBid !== undefined ? toSafeDecimal(updates.RotoBid, currentRow.RowNumber, 'RotoBid', 0) : toSafeDecimal(currentRow.RotoBid, currentRow.RowNumber, 'RotoBid', 0);
+            paintBid = updates.PaintBid !== undefined ? toSafeDecimal(updates.PaintBid, currentRow.RowNumber, 'PaintBid', 0) : toSafeDecimal(currentRow.PaintBid, currentRow.RowNumber, 'PaintBid', 0);
+            compBid = updates.CompBid !== undefined ? toSafeDecimal(updates.CompBid, currentRow.RowNumber, 'CompBid', 0) : toSafeDecimal(currentRow.CompBid, currentRow.RowNumber, 'CompBid', 0);
+            cgBid = updates.CGBid !== undefined ? toSafeDecimal(updates.CGBid, currentRow.RowNumber, 'CGBid', 0) : toSafeDecimal(currentRow.CGBid, currentRow.RowNumber, 'CGBid', 0);
+        } catch (e) {
+            e.statusCode = 400;
+            throw e;
+        }
 
         // Dependent calculation: TotalBid = RotoBid + PaintBid + CompBid + CGBid
-        const calculatedTotalBid = rotoBid + paintBid + compBid + cgBid;
+        const calculatedTotalBid = Number((rotoBid + paintBid + compBid + cgBid).toFixed(2));
         const totalBid = calculatedTotalBid;
 
         // HeadIn, TailOut, FrameRange
-        let headIn = updates.HeadIn !== undefined ? (updates.HeadIn !== null && updates.HeadIn !== '' ? parseInt(updates.HeadIn, 10) : null) : currentRow.HeadIn;
-        let tailOut = updates.TailOut !== undefined ? (updates.TailOut !== null && updates.TailOut !== '' ? parseInt(updates.TailOut, 10) : null) : currentRow.TailOut;
+        let headIn = currentRow.HeadIn;
+        let tailOut = currentRow.TailOut;
+        try {
+            if (updates.HeadIn !== undefined) {
+                headIn = (updates.HeadIn !== null && String(updates.HeadIn).trim() !== '') ? toSafeInt(updates.HeadIn, currentRow.RowNumber, 'HeadIn') : null;
+            }
+            if (updates.TailOut !== undefined) {
+                tailOut = (updates.TailOut !== null && String(updates.TailOut).trim() !== '') ? toSafeInt(updates.TailOut, currentRow.RowNumber, 'TailOut') : null;
+            }
+        } catch (e) {
+            e.statusCode = 400;
+            throw e;
+        }
         let frameRange = updates.FrameRange !== undefined ? updates.FrameRange : currentRow.FrameRange;
 
         // Dependent calculation: FrameRange from HeadIn and TailOut
@@ -403,6 +634,7 @@ exports.updateRow = async (rowId, updates) => {
 
         // Run existing validation rules on merged data
         const mergedRowForValidation = {
+            RowNumber: currentRow.RowNumber,
             Project: project,
             Episode: episode,
             ShotName: shotName,
@@ -419,7 +651,9 @@ exports.updateRow = async (rowId, updates) => {
         };
         const validation = runValidations(mergedRowForValidation);
         if (validation.status !== 'VALID') {
-            throw new Error(`Row validation failed: ${validation.message || 'Invalid row data'}`);
+            const err = new Error(`Row validation failed: ${validation.message || 'Invalid row data'}`);
+            err.statusCode = 400;
+            throw err;
         }
 
         // 3. Resolve Project and detect cross-project conflicts (Check 1)
@@ -456,10 +690,12 @@ exports.updateRow = async (rowId, updates) => {
             const batchProj = bpRes.recordset?.[0];
 
             if (editedProj && String(editedProj.ProjectId) !== String(batchProjectId)) {
-                throw new Error(
+                const err = new Error(
                     `Project conflict: ImportBatch ${currentRow.ImportBatchID} belongs to Project "${batchProj?.ProjectCode}" (ID: ${batchProjectId}), ` +
                     `but edited row specifies Project "${project}" (ID: ${editedProj.ProjectId}). Cross-project reassignment is prohibited.`
                 );
+                err.statusCode = 400;
+                throw err;
             }
             resolvedProjectId = batchProjectId;
             resolvedProjectCode = batchProj?.ProjectCode;
@@ -467,34 +703,36 @@ exports.updateRow = async (rowId, updates) => {
             resolvedProjectId = editedProj.ProjectId;
             resolvedProjectCode = editedProj.ProjectCode;
         } else {
-            throw new Error(`Cannot resolve Project for row ${rowId}. Project "${project}" does not exist in ProjectMaster.`);
+            const err = new Error(`Cannot resolve Project for row ${rowId}. Project "${project}" does not exist in ProjectMaster.`);
+            err.statusCode = 400;
+            throw err;
         }
 
         // 4. Update ImportBatchRow in SQL Server
         const updateRowReq = new sql.Request(transaction);
         updateRowReq.input('RowID', sql.BigInt, rowId);
-        updateRowReq.input('Project', sql.NVarChar(255), project || null);
-        updateRowReq.input('Episode', sql.NVarChar(255), episode || null);
-        updateRowReq.input('ShotName', sql.NVarChar(255), shotName || null);
-        updateRowReq.input('ClientShotName', sql.NVarChar(255), clientShotName || null);
-        updateRowReq.input('Batch', sql.NVarChar(255), batch !== undefined && batch !== null ? String(batch) : null);
-        updateRowReq.input('Department', sql.NVarChar(255), department || null);
-        updateRowReq.input('HeadIn', sql.Int, headIn);
-        updateRowReq.input('TailOut', sql.Int, tailOut);
-        updateRowReq.input('FrameRange', sql.NVarChar(100), frameRange ? String(frameRange) : null);
-        updateRowReq.input('SOW', sql.NVarChar, sow || null);
-        updateRowReq.input('Notes', sql.NVarChar, notes || null);
-        updateRowReq.input('Vendor', sql.NVarChar(255), vendor || null);
-        updateRowReq.input('Complexity', sql.NVarChar(50), complexity || null);
-        updateRowReq.input('RotoBid', sql.Decimal(10, 2), rotoBid);
-        updateRowReq.input('PaintBid', sql.Decimal(10, 2), paintBid);
-        updateRowReq.input('CompBid', sql.Decimal(10, 2), compBid);
-        updateRowReq.input('CGBid', sql.Decimal(10, 2), cgBid);
-        updateRowReq.input('TotalBid', sql.Decimal(10, 2), totalBid);
-        updateRowReq.input('ETA', sql.Date, eta ? new Date(eta) : null);
-        updateRowReq.input('Status', sql.NVarChar(100), status || null);
-        updateRowReq.input('ValidationStatus', sql.NVarChar(50), validation.status);
-        updateRowReq.input('ValidationMessage', sql.NVarChar, validation.message || null);
+        updateRowReq.input('Project', sql.NVarChar(255), toSafeString(project, 255));
+        updateRowReq.input('Episode', sql.NVarChar(100), toSafeString(episode, 100));
+        updateRowReq.input('ShotName', sql.NVarChar(255), toSafeString(shotName, 255));
+        updateRowReq.input('ClientShotName', sql.NVarChar(255), toSafeString(clientShotName, 255));
+        updateRowReq.input('Batch', sql.NVarChar(255), toSafeString(batch, 255));
+        updateRowReq.input('Department', sql.NVarChar(255), toSafeString(department, 255));
+        updateRowReq.input('HeadIn', sql.Int, toSafeInt(headIn));
+        updateRowReq.input('TailOut', sql.Int, toSafeInt(tailOut));
+        updateRowReq.input('FrameRange', sql.NVarChar(100), toSafeString(frameRange, 100));
+        updateRowReq.input('SOW', sql.NVarChar, toSafeString(sow));
+        updateRowReq.input('Notes', sql.NVarChar, toSafeString(notes));
+        updateRowReq.input('Vendor', sql.NVarChar(255), toSafeString(vendor, 255));
+        updateRowReq.input('Complexity', sql.NVarChar(50), toSafeString(complexity, 50));
+        updateRowReq.input('RotoBid', sql.Decimal(10, 2), toSafeDecimal(rotoBid));
+        updateRowReq.input('PaintBid', sql.Decimal(10, 2), toSafeDecimal(paintBid));
+        updateRowReq.input('CompBid', sql.Decimal(10, 2), toSafeDecimal(compBid));
+        updateRowReq.input('CGBid', sql.Decimal(10, 2), toSafeDecimal(cgBid));
+        updateRowReq.input('TotalBid', sql.Decimal(10, 2), toSafeDecimal(totalBid));
+        updateRowReq.input('ETA', sql.Date, finalEta);
+        updateRowReq.input('Status', sql.NVarChar(100), toSafeString(status, 100));
+        updateRowReq.input('ValidationStatus', sql.NVarChar(50), toSafeString(validation.status, 50));
+        updateRowReq.input('ValidationMessage', sql.NVarChar, toSafeString(validation.message));
 
         await updateRowReq.query(`
             UPDATE ImportBatchRow SET
@@ -528,7 +766,7 @@ exports.updateRow = async (rowId, updates) => {
         const newShotCode = (shotName || clientShotName || oldShotCode).trim();
         const duration = (headIn !== null && tailOut !== null && !isNaN(headIn) && !isNaN(tailOut)) ? (tailOut - headIn + 1) : null;
         const description = (sow || notes || '').trim();
-        const dueDate = eta ? new Date(eta) : null;
+        const dueDate = finalEta;
 
         const shotReq = new sql.Request(transaction);
         shotReq.input('ProjectId', sql.BigInt, resolvedProjectId);
@@ -550,10 +788,12 @@ exports.updateRow = async (rowId, updates) => {
 
         if (shotRes.recordset && shotRes.recordset.length > 0) {
             if (shotRes.recordset.length > 1) {
-                throw new Error(
+                const err = new Error(
                     `Ambiguous shot match: Found ${shotRes.recordset.length} matching shots for "${newShotCode}" ` +
                     `in Project "${resolvedProjectCode}". Duplicate shots detected; update halted.`
                 );
+                err.statusCode = 400;
+                throw err;
             }
 
             shotId = shotRes.recordset[0].ShotId;
@@ -577,6 +817,9 @@ exports.updateRow = async (rowId, updates) => {
         }
 
         // 6. Reel change validation — NO auto-creation of ReelMaster or SequenceMaster (Check 7)
+        const isEpisodeExplicitlyChanged = (updates.Episode !== undefined && updates.Episode !== null) &&
+            String(updates.Episode).trim() !== String(currentRow.Episode || '').trim();
+
         if (shotId && sequenceId && episode) {
             const seqCheckReq = new sql.Request(transaction);
             seqCheckReq.input('SequenceId', sql.BigInt, sequenceId);
@@ -611,12 +854,16 @@ exports.updateRow = async (rowId, updates) => {
                             SET SequenceId = @SequenceId
                             WHERE ShotId = @ShotId
                         `);
-                    } else {
-                        throw new Error(
+                    } else if (isEpisodeExplicitlyChanged) {
+                        const err = new Error(
                             `Target Reel/Sequence "${reelName}" does not exist in Project "${resolvedProjectCode}". ` +
                             `Automatic creation of Reel/Sequence records without explicit approval is not permitted.`
                         );
+                        err.statusCode = 400;
+                        throw err;
                     }
+                    // If Episode was NOT explicitly modified (e.g. existing row edit with legacy mislinked shot),
+                    // allow row updates (bids, notes, frame ranges) to succeed without throwing an unapproved reel creation error.
                 }
             }
         }
@@ -665,10 +912,12 @@ exports.updateRow = async (rowId, updates) => {
                 `);
 
                 if (taskCheckRes.recordset && taskCheckRes.recordset.length > 1) {
-                    throw new Error(
+                    const err = new Error(
                         `Integrity violation: Found ${taskCheckRes.recordset.length} active TaskMaster records for ShotID ${shotId} ` +
                         `and Stage "${item.name}". Multiple active tasks detected; update halted.`
                     );
+                    err.statusCode = 400;
+                    throw err;
                 }
 
                 let taskId;
@@ -687,23 +936,29 @@ exports.updateRow = async (rowId, updates) => {
                     if (newEstimatedHours !== currentEstHours) {
                         // Estimate protection gates (Checks 6, 8)
                         if (existingTask.StatusID === 4) {
-                            throw new Error(
+                            const err = new Error(
                                 `Cannot modify EstimatedHours on Task "${existingTask.TaskCode}": Task is already Completed.`
                             );
+                            err.statusCode = 400;
+                            throw err;
                         }
 
                         if (existingTask.timeLogCount > 0 && newEstimatedHours < Number(existingTask.totalLoggedHours)) {
-                            throw new Error(
+                            const err = new Error(
                                 `Cannot reduce EstimatedHours (${newEstimatedHours}h) on Task "${existingTask.TaskCode}": ` +
                                 `Task has ${existingTask.totalLoggedHours}h of logged production time.`
                             );
+                            err.statusCode = 400;
+                            throw err;
                         }
 
                         if (existingTask.assignmentCount > 0 && newEstimatedHours < Number(existingTask.activeAssignedTargetHours)) {
-                            throw new Error(
+                            const err = new Error(
                                 `Cannot reduce EstimatedHours (${newEstimatedHours}h) on Task "${existingTask.TaskCode}": ` +
                                 `Task has ${existingTask.activeAssignedTargetHours}h actively assigned to artists.`
                             );
+                            err.statusCode = 400;
+                            throw err;
                         }
                     }
 
@@ -780,7 +1035,7 @@ exports.revalidateBatch = async (batchId) => {
             if (duplicateKey !== '__') {
                 if (shotSet.has(duplicateKey)) {
                     validation.status = 'INVALID';
-                    validation.message += (validation.message ? ' | ' : '') + `Duplicate Shot in Project/Reel.`;
+                    validation.message += (validation.message ? ' | ' : '') + `Row ${row.RowNumber}: Duplicate Shot in Project/Reel (${row.ShotName})`;
                 } else {
                     shotSet.add(duplicateKey);
                 }
@@ -791,15 +1046,15 @@ exports.revalidateBatch = async (batchId) => {
 
             await transaction.request()
                 .input('RowID', sql.BigInt, row.BatchRowID)
-                .input('Status', sql.NVarChar, validation.status)
-                .input('Msg', sql.NVarChar, validation.message)
-                .input('HeadIn', sql.Int, row.HeadIn !== undefined ? row.HeadIn : null)
-                .input('TailOut', sql.Int, row.TailOut !== undefined ? row.TailOut : null)
-                .input('RotoBid', sql.Decimal, row.RotoBid !== undefined ? row.RotoBid : null)
-                .input('PaintBid', sql.Decimal, row.PaintBid !== undefined ? row.PaintBid : null)
-                .input('CompBid', sql.Decimal, row.CompBid !== undefined ? row.CompBid : null)
-                .input('CGBid', sql.Decimal, row.CGBid !== undefined ? row.CGBid : null)
-                .input('TotalBid', sql.Decimal, row.TotalBid !== undefined ? row.TotalBid : null)
+                .input('Status', sql.NVarChar(50), toSafeString(validation.status, 50))
+                .input('Msg', sql.NVarChar, toSafeString(validation.message))
+                .input('HeadIn', sql.Int, toSafeInt(row.HeadIn))
+                .input('TailOut', sql.Int, toSafeInt(row.TailOut))
+                .input('RotoBid', sql.Decimal(18, 2), toSafeDecimal(row.RotoBid))
+                .input('PaintBid', sql.Decimal(18, 2), toSafeDecimal(row.PaintBid))
+                .input('CompBid', sql.Decimal(18, 2), toSafeDecimal(row.CompBid))
+                .input('CGBid', sql.Decimal(18, 2), toSafeDecimal(row.CGBid))
+                .input('TotalBid', sql.Decimal(18, 2), toSafeDecimal(row.TotalBid))
                 .query(`
                     UPDATE ImportBatchRow
                     SET ValidationStatus = @Status,
@@ -909,8 +1164,6 @@ exports.approveBatch = async (batchId, userId) => {
 
     try {
         const projectCodeName = (allRows[0].Project || 'NIKAM').trim();
-        const reelName = (allRows[0].Episode || allRows[0].Reel || 'R01').trim();
-        const seqCodeName = reelName; // For NIKAM client Excel, Reel = Sequence = R01
 
         // 3.1 Resolve/Create ProjectMaster with UPDLOCK
         let projectId;
@@ -935,67 +1188,88 @@ exports.approveBatch = async (batchId, userId) => {
             `);
         }
 
-        // 3.2 Resolve/Create ReelMaster with UPDLOCK
-        let reelId;
-        const reelReq = new sql.Request(transaction);
-        reelReq.input('ProjectId', sql.BigInt, projectId);
-        reelReq.input('ReelName', sql.NVarChar, reelName);
-        const reelRes = await reelReq.query(`
-            SELECT ReelId FROM ReelMaster WITH (UPDLOCK, HOLDLOCK)
-            WHERE ProjectId = @ProjectId AND ReelName = @ReelName
-        `);
+        // 3.2 Resolve/Create ReelMaster and SequenceMaster per distinct Episode
+        // Maintain a mapping: normalizedEpisode -> { reelId, sequenceId, reelName }
+        const episodeMap = new Map();
+        let firstReelId = null;
+        let firstSequenceId = null;
 
-        if (reelRes.recordset && reelRes.recordset.length > 0) {
-            reelId = reelRes.recordset[0].ReelId;
-        } else {
-            reelId = await getNextIdWithLock(transaction, 'ReelMaster', 'ReelId');
-            const insertReelReq = new sql.Request(transaction);
-            insertReelReq.input('ReelId', sql.BigInt, reelId);
-            insertReelReq.input('ProjectId', sql.BigInt, projectId);
-            insertReelReq.input('ReelName', sql.NVarChar, reelName);
-            await insertReelReq.query(`
-                INSERT INTO ReelMaster (ReelId, ProjectId, ReelName)
-                VALUES (@ReelId, @ProjectId, @ReelName)
-            `);
+        for (const row of allRows) {
+            const rowEpisode = (row.Episode || row.Reel || 'R01').trim();
+            const normalizedEp = rowEpisode.toUpperCase();
+
+            if (!episodeMap.has(normalizedEp)) {
+                // 3.2.1 Resolve or create ReelMaster with UPDLOCK
+                let reelId;
+                const reelReq = new sql.Request(transaction);
+                reelReq.input('ProjectId', sql.BigInt, projectId);
+                reelReq.input('ReelName', sql.NVarChar, rowEpisode);
+                const reelRes = await reelReq.query(`
+                    SELECT ReelId FROM ReelMaster WITH (UPDLOCK, HOLDLOCK)
+                    WHERE ProjectId = @ProjectId AND ReelName = @ReelName
+                `);
+
+                if (reelRes.recordset && reelRes.recordset.length > 0) {
+                    reelId = reelRes.recordset[0].ReelId;
+                } else {
+                    reelId = await getNextIdWithLock(transaction, 'ReelMaster', 'ReelId');
+                    const insertReelReq = new sql.Request(transaction);
+                    insertReelReq.input('ReelId', sql.BigInt, reelId);
+                    insertReelReq.input('ProjectId', sql.BigInt, projectId);
+                    insertReelReq.input('ReelName', sql.NVarChar, rowEpisode);
+                    await insertReelReq.query(`
+                        INSERT INTO ReelMaster (ReelId, ProjectId, ReelName)
+                        VALUES (@ReelId, @ProjectId, @ReelName)
+                    `);
+                }
+
+                // 3.2.2 Resolve or create SequenceMaster with UPDLOCK
+                let sequenceId;
+                const seqReq = new sql.Request(transaction);
+                seqReq.input('ReelId', sql.BigInt, reelId);
+                seqReq.input('SeqCode', sql.NVarChar, rowEpisode);
+                const seqRes = await seqReq.query(`
+                    SELECT SequenceId FROM SequenceMaster WITH (UPDLOCK, HOLDLOCK)
+                    WHERE ReelId = @ReelId AND (SequenceCode = @SeqCode OR SequenceName = @SeqCode)
+                `);
+
+                if (seqRes.recordset && seqRes.recordset.length > 0) {
+                    sequenceId = seqRes.recordset[0].SequenceId;
+                } else {
+                    sequenceId = await getNextIdWithLock(transaction, 'SequenceMaster', 'SequenceId');
+                    const insertSeqReq = new sql.Request(transaction);
+                    insertSeqReq.input('SequenceId', sql.BigInt, sequenceId);
+                    insertSeqReq.input('ReelId', sql.BigInt, reelId);
+                    insertSeqReq.input('SeqCode', sql.NVarChar, rowEpisode);
+                    await insertSeqReq.query(`
+                        INSERT INTO SequenceMaster (SequenceId, ReelId, SequenceCode, SequenceName)
+                        VALUES (@SequenceId, @ReelId, @SeqCode, @SeqCode)
+                    `);
+                }
+
+                episodeMap.set(normalizedEp, { reelId, sequenceId, reelName: rowEpisode });
+                if (!firstReelId) firstReelId = reelId;
+                if (!firstSequenceId) firstSequenceId = sequenceId;
+            }
         }
 
-        // 3.3 Resolve/Create SequenceMaster with UPDLOCK
-        let sequenceId;
-        const seqReq = new sql.Request(transaction);
-        seqReq.input('ReelId', sql.BigInt, reelId);
-        seqReq.input('SeqCode', sql.NVarChar, seqCodeName);
-        const seqRes = await seqReq.query(`
-            SELECT SequenceId FROM SequenceMaster WITH (UPDLOCK, HOLDLOCK)
-            WHERE ReelId = @ReelId AND (SequenceCode = @SeqCode OR SequenceName = @SeqCode)
-        `);
-
-        if (seqRes.recordset && seqRes.recordset.length > 0) {
-            sequenceId = seqRes.recordset[0].SequenceId;
-        } else {
-            sequenceId = await getNextIdWithLock(transaction, 'SequenceMaster', 'SequenceId');
-            const insertSeqReq = new sql.Request(transaction);
-            insertSeqReq.input('SequenceId', sql.BigInt, sequenceId);
-            insertSeqReq.input('ReelId', sql.BigInt, reelId);
-            insertSeqReq.input('SeqCode', sql.NVarChar, seqCodeName);
-            await insertSeqReq.query(`
-                INSERT INTO SequenceMaster (SequenceId, ReelId, SequenceCode, SequenceName)
-                VALUES (@SequenceId, @ReelId, @SeqCode, @SeqCode)
-            `);
-        }
-
-        // 3.4 Resolve/Create/Update ShotMaster records
+        // 3.3 Resolve/Create/Update ShotMaster records mapped to each row's distinct SequenceId
         let shotsCreated = 0;
         let shotsUpdated = 0;
 
         for (const row of allRows) {
             const shotCode = (row.ShotName || row.ClientShotName).trim();
+            const rowEpisode = (row.Episode || row.Reel || 'R01').trim();
+            const mapping = episodeMap.get(rowEpisode.toUpperCase());
+            const targetSequenceId = mapping ? mapping.sequenceId : firstSequenceId;
+
             const frameStart = (row.HeadIn !== null && row.HeadIn !== undefined && row.HeadIn !== '') ? parseInt(row.HeadIn, 10) : null;
             const frameEnd = (row.TailOut !== null && row.TailOut !== undefined && row.TailOut !== '') ? parseInt(row.TailOut, 10) : null;
             const duration = (frameStart !== null && frameEnd !== null && !isNaN(frameStart) && !isNaN(frameEnd)) ? (frameEnd - frameStart + 1) : null;
             const thumbnailPath = row.ThumbnailPath || null;
 
             const shotCheckReq = new sql.Request(transaction);
-            shotCheckReq.input('SequenceId', sql.BigInt, sequenceId);
+            shotCheckReq.input('SequenceId', sql.BigInt, targetSequenceId);
             shotCheckReq.input('ShotCode', sql.NVarChar, shotCode);
             const shotCheckRes = await shotCheckReq.query(`
                 SELECT ShotId FROM ShotMaster WITH (UPDLOCK, HOLDLOCK)
@@ -1023,7 +1297,7 @@ exports.approveBatch = async (batchId, userId) => {
                 const shotId = await getNextIdWithLock(transaction, 'ShotMaster', 'ShotId');
                 const insertShotReq = new sql.Request(transaction);
                 insertShotReq.input('ShotId', sql.BigInt, shotId);
-                insertShotReq.input('SequenceId', sql.BigInt, sequenceId);
+                insertShotReq.input('SequenceId', sql.BigInt, targetSequenceId);
                 insertShotReq.input('ShotCode', sql.NVarChar, shotCode);
                 insertShotReq.input('FrameStart', sql.Int, frameStart);
                 insertShotReq.input('FrameEnd', sql.Int, frameEnd);
@@ -1037,7 +1311,7 @@ exports.approveBatch = async (batchId, userId) => {
             }
         }
 
-        // 3.5 Update ImportBatch status to APPROVED
+        // 3.4 Update ImportBatch status to APPROVED
         const updateBatchReq = new sql.Request(transaction);
         updateBatchReq.input('BatchID', sql.BigInt, batchId);
         updateBatchReq.input('ProjectID', sql.BigInt, projectId);
@@ -1056,9 +1330,10 @@ exports.approveBatch = async (batchId, userId) => {
             message: 'Batch approved successfully',
             importBatchId: batchId,
             projectId: projectId,
-            reelId: reelId,
-            sequenceId: sequenceId,
+            reelId: firstReelId,
+            sequenceId: firstSequenceId,
             totalApprovedRows: allRows.length,
+            totalDistinctEpisodes: episodeMap.size,
             shotsCreated: shotsCreated,
             shotsUpdated: shotsUpdated
         };
@@ -1343,6 +1618,8 @@ exports.getBatchSummary = async (batchId) => {
     };
 };
 
-
-
+exports.parseDate = parseDate;
+exports.isValidCalendarDate = isValidCalendarDate;
+exports.toSafeDecimal = toSafeDecimal;
+exports.toSafeInt = toSafeInt;
 

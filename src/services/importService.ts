@@ -69,7 +69,7 @@ export const importService = {
         const response = await api.post('/import/upload', formData, {
             headers: { 'Content-Type': 'multipart/form-data' }
         });
-        return response.data;
+        return response.data?.data || response.data;
     },
 
     getBatches: async (): Promise<ImportBatch[]> => {

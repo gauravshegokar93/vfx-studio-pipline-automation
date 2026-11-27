@@ -175,8 +175,8 @@ export default function EmployeePerformancePage() {
                       <TableHead className="text-right">Reworks</TableHead>
                       <TableHead className="text-right">Completed</TableHead>
                       <TableHead className="text-right">Overdue</TableHead>
-                      <TableHead className="text-right">Target Bid</TableHead>
-                      <TableHead className="text-right">Actual Bid</TableHead>
+                      <TableHead className="text-right">Assigned Bid</TableHead>
+                      <TableHead className="text-right">Utilized Bid</TableHead>
                       <TableHead className="text-right pr-6">Remaining Bid</TableHead>
                     </TableRow>
                   </TableHeader>

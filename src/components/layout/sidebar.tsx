@@ -66,7 +66,7 @@ export function AppSidebar({ activePath }: { activePath?: string } = {}) {
       title: 'PRODUCTION',
       items: [
         { label: 'My Tasks', icon: CheckSquare, href: '/tasks', permission: 'tasks.view' },
-        { label: 'Review Queue', icon: CheckSquare, href: '/reviews', permission: 'projects.view' },
+        { label: 'Review Queue', icon: CheckSquare, href: '/reviews', permission: 'tasks.approve' },
         { label: 'Department Queue', icon: LayoutList, href: '/department-queue', permission: 'departments.view' },
         { label: 'Department Progress', icon: Gauge, href: '/department-progress', permission: 'workspace.production_head' },
         { label: 'Artist Allocation', icon: Users, href: '/workload', permission: 'artists.view' },

@@ -169,13 +169,13 @@ export default function WorkloadPage() {
   // Execute Assignment
   const handleConfirmAssignment = async () => {
     if (!selectedTaskToAssign || newAllocations.length === 0) {
-      toast({ title: 'Validation Error', description: 'Please select at least one artist and enter their target bid.', variant: 'destructive' });
+      toast({ title: 'Validation Error', description: 'Please select at least one artist and enter their assigned bid.', variant: 'destructive' });
       return;
     }
 
     const validAllocations = newAllocations.filter(a => a.targetBid > 0);
     if (validAllocations.length === 0) {
-      toast({ title: 'Validation Error', description: 'Selected artists must have a target bid greater than 0.', variant: 'destructive' });
+      toast({ title: 'Validation Error', description: 'Selected artists must have an assigned bid greater than 0.', variant: 'destructive' });
       return;
     }
 
@@ -228,7 +228,7 @@ export default function WorkloadPage() {
         targetBid: targetBid,
         remarks: remarks
       });
-      toast({ title: 'Target Adjusted', description: `Target bid for ${selectedTaskToAdjust.taskCode} updated to ${targetBid} Bid.` });
+      toast({ title: 'Assigned Bid Adjusted', description: `Assigned bid for ${selectedTaskToAdjust.taskCode} updated to ${targetBid} Bid.` });
       setAdjustModalOpen(false);
       loadMasterData();
       if (selectedArtistItem) {
@@ -299,18 +299,18 @@ export default function WorkloadPage() {
           <Card className="bg-card border-none p-6 shadow-lg">
             <div className="flex justify-between items-start">
               <div>
-                <p className="text-xs font-bold text-muted-foreground uppercase">Allocated Target Bid</p>
+                <p className="text-xs font-bold text-muted-foreground uppercase">Assigned Bid</p>
                 <h3 className="text-3xl font-headline text-yellow-400 mt-1">{formattedBid(metrics.totalTargetAllocatedBids)}</h3>
               </div>
               <Clock className="text-yellow-400 w-5 h-5" />
             </div>
-            <p className="text-[10px] text-muted-foreground mt-2 uppercase font-semibold">Total Target Allocation</p>
+            <p className="text-[10px] text-muted-foreground mt-2 uppercase font-semibold">Total Assigned Allocation</p>
           </Card>
 
           <Card className="bg-card border-none p-6 shadow-lg">
             <div className="flex justify-between items-start">
               <div>
-                <p className="text-xs font-bold text-muted-foreground uppercase">Actual Worked Bid</p>
+                <p className="text-xs font-bold text-muted-foreground uppercase">Utilized Bid</p>
                 <h3 className="text-3xl font-headline text-emerald-400 mt-1">{formattedBid(metrics.totalActualBids)}</h3>
               </div>
               <UserCheck className="text-emerald-400 w-5 h-5" />
@@ -380,8 +380,8 @@ export default function WorkloadPage() {
                       <TableHead className="text-center">Completed</TableHead>
                       <TableHead className="text-center text-crimson">Overdue</TableHead>
                       <TableHead className="text-center">Complexity</TableHead>
-                      <TableHead className="text-right">Target Bid</TableHead>
-                      <TableHead className="text-right">Actual Bid</TableHead>
+                      <TableHead className="text-right">Assigned Bid</TableHead>
+                      <TableHead className="text-right">Utilized Bid</TableHead>
                       <TableHead className="text-right">Remaining Bid</TableHead>
                       <TableHead className="pr-6 text-right">Details</TableHead>
                     </TableRow>
@@ -551,11 +551,11 @@ export default function WorkloadPage() {
                       <p className="text-xl font-bold text-white mt-0.5">{selectedArtistItem?.taskCount} Tasks</p>
                     </div>
                     <div>
-                      <p className="text-[10px] uppercase font-bold text-muted-foreground">Target Bid</p>
+                      <p className="text-[10px] uppercase font-bold text-muted-foreground">Assigned Bid</p>
                       <p className="text-xl font-bold text-yellow-400 mt-0.5">{formattedBid(selectedArtistItem?.targetBid)}</p>
                     </div>
                     <div>
-                      <p className="text-[10px] uppercase font-bold text-muted-foreground">Actual Worked Bid</p>
+                      <p className="text-[10px] uppercase font-bold text-muted-foreground">Utilized Bid</p>
                       <p className="text-xl font-bold text-emerald-400 mt-0.5">{formattedBid(selectedArtistItem?.actualBid)} Bid</p>
                       <p className="text-[10px] text-muted-foreground mt-0.5">{selectedArtistItem?.actualHours?.toFixed(1) || (selectedArtistItem?.actualBid ? (selectedArtistItem.actualBid * 8).toFixed(1) : '0.0')} hrs</p>
                     </div>
@@ -599,14 +599,14 @@ export default function WorkloadPage() {
                           <div className="flex justify-between items-center pt-2 border-t border-sidebar-border/40 text-xs">
                             <div className="flex flex-col gap-1 font-mono text-[10px]">
                               <span className="flex items-center gap-1 text-muted-foreground">
-                                Est: {formattedBid(estBid)}
+                                Orig: {formattedBid(estBid)}
                                 {tgtBid > estBid && (
-                                  <span title="Target exceeds Client Estimate"><AlertCircle className="w-3 h-3 text-red-500" /></span>
+                                  <span title="Assigned bid exceeds Original Bid"><AlertCircle className="w-3 h-3 text-red-500" /></span>
                                 )}
                               </span>
-                              <span className="text-yellow-400 font-bold">Tgt: {formattedBid(tgtBid)}</span>
+                              <span className="text-yellow-400 font-bold">Assigned: {formattedBid(tgtBid)}</span>
                               <span className="text-crimson font-bold mt-0.5 border-t border-sidebar-border/30 pt-0.5">
-                                Actual Logged = {actualHrs.toFixed(1)} hrs <span className="text-[9px] text-muted-foreground font-normal">({(actualHrs / 8).toFixed(2)} Bid)</span>
+                                Utilized = {actualHrs.toFixed(1)} hrs <span className="text-[9px] text-muted-foreground font-normal">({(actualHrs / 8).toFixed(2)} Bid)</span>
                               </span>
                             </div>
                             <div className="flex gap-2">
@@ -614,7 +614,7 @@ export default function WorkloadPage() {
                                 Assign Artist
                               </Button>
                               <Button size="sm" variant="outline" className="h-6 text-[10px] border-sidebar-border hover:bg-yellow-500 hover:text-white transition-all px-2" onClick={() => handleOpenAdjustModal(t)}>
-                                Adjust Target
+                                Adjust Assigned Bid
                               </Button>
                             </div>
                           </div>
@@ -744,7 +744,7 @@ export default function WorkloadPage() {
 
                       {newAllocations.length > 0 && (
                         <div className="space-y-3 pt-2">
-                          <Label className="text-xs uppercase font-bold text-emerald-400 border-b border-sidebar-border/50 pb-1 block">Set Target Bids</Label>
+                          <Label className="text-xs uppercase font-bold text-emerald-400 border-b border-sidebar-border/50 pb-1 block">Set Assigned Bids</Label>
                           {newAllocations.map((alloc) => {
                             const uId = alloc.artist.userId || alloc.artist.id;
                             const otherPending = newAllocations.filter(a => (a.artist.userId || a.artist.id) !== uId).reduce((acc, curr) => acc + curr.targetBid, 0);
@@ -812,9 +812,9 @@ export default function WorkloadPage() {
           <DialogContent className="bg-sidebar border-sidebar-border text-white max-w-lg">
             <DialogHeader>
               <DialogTitle className="text-2xl font-headline flex items-center gap-3">
-                <Briefcase className="text-yellow-400" /> Adjust Target: {selectedTaskToAdjust?.taskCode}
+                <Briefcase className="text-yellow-400" /> Adjust Assigned Bid: {selectedTaskToAdjust?.taskCode}
               </DialogTitle>
-              <DialogDescription className="hidden">Form to adjust target bid.</DialogDescription>
+              <DialogDescription className="hidden">Form to adjust assigned bid.</DialogDescription>
             </DialogHeader>
 
             <div className="space-y-6 py-4">
@@ -827,19 +827,19 @@ export default function WorkloadPage() {
                   </p>
                 </div>
                 <div className="bg-sidebar-accent/50 p-4 rounded-xl border border-sidebar-border">
-                  <p className="text-muted-foreground uppercase font-bold text-[10px]">Client Estimate</p>
+                  <p className="text-muted-foreground uppercase font-bold text-[10px]">Original Bid</p>
                   <p className="text-white font-mono font-bold text-sm mt-1">
                     {formattedBid(selectedTaskToAdjust?.estimatedBid !== undefined && selectedTaskToAdjust?.estimatedBid !== null ? selectedTaskToAdjust.estimatedBid : (selectedTaskToAdjust?.estimatedHours ? selectedTaskToAdjust.estimatedHours / 8 : 0))}
                   </p>
                 </div>
                 <div className="bg-sidebar-accent/50 p-4 rounded-xl border border-sidebar-border">
-                  <p className="text-muted-foreground uppercase font-bold text-[10px]">Actual Logged</p>
+                  <p className="text-muted-foreground uppercase font-bold text-[10px]">Utilized Bid</p>
                   <p className="text-emerald-400 font-mono font-bold text-sm mt-1">
                     {formattedBid(selectedTaskToAdjust?.actualHours ? selectedTaskToAdjust.actualHours / 8 : 0)}
                   </p>
                 </div>
                 <div className="bg-sidebar-accent/50 p-4 rounded-xl border border-sidebar-border">
-                  <p className="text-muted-foreground uppercase font-bold text-[10px]">Target Remaining</p>
+                  <p className="text-muted-foreground uppercase font-bold text-[10px]">Remaining Bid</p>
                   <p className="text-crimson font-mono font-bold text-sm mt-1">
                     {formattedBid(Math.max(0, (selectedTaskToAdjust?.targetHours || 0) - (selectedTaskToAdjust?.actualHours || 0)) / 8)}
                   </p>
@@ -854,7 +854,7 @@ export default function WorkloadPage() {
                     return (
                       <div className="bg-red-500/10 border border-red-500/30 p-3 rounded-lg flex items-center gap-3">
                         <AlertCircle className="w-5 h-5 text-red-500 shrink-0" />
-                        <p className="text-xs text-red-400 font-medium">Warning: Target allocation ({targetBid.toFixed(2)} Bid) exceeds client estimate ({estBid.toFixed(2)} Bid).</p>
+                        <p className="text-xs text-red-400 font-medium">Warning: Assigned bid ({targetBid.toFixed(2)} Bid) exceeds Original Bid ({estBid.toFixed(2)} Bid).</p>
                       </div>
                     );
                   }
@@ -864,7 +864,7 @@ export default function WorkloadPage() {
 
               {/* Input */}
               <div className="space-y-3">
-                <Label className="text-xs uppercase font-bold text-muted-foreground">New Target Allocation (Bid)</Label>
+                <Label className="text-xs uppercase font-bold text-muted-foreground">New Assigned Bid</Label>
                 <div className="relative">
                   <Input
                     type="number"

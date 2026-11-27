@@ -4,16 +4,15 @@ const authMiddleware = require('../middleware/authMiddleware');
 const { sql, config } = require('../config/db');
 
 function secured(handler) {
-  return authMiddleware(['Super Admin', 'Admin', 'Production Head', 'Department Supervisor', 'Lead', 'Artist'], handler);
+  return authMiddleware(['Super Admin', 'Admin', 'Production Head', 'Project Manager', 'Department Supervisor', 'Team Lead', 'Lead', 'Artist', 'QC Artist'], handler);
 }
 
 /**
- * Task Ownership & State Validator
+ * Task Ownership & State Validator (Used for Starting Work Sessions and Manual Time Logging)
  */
 async function validateTaskOwnership(pool, taskId, authUserId) {
   const request = pool.request();
   request.input('TaskId', sql.BigInt, taskId);
-
   request.input('AuthUserId', sql.BigInt, authUserId);
 
   const taskQuery = await request.query(`
@@ -36,7 +35,6 @@ async function validateTaskOwnership(pool, taskId, authUserId) {
   }
 
   const task = taskQuery.recordset[0];
-
   const statusIdNum = parseInt(task.StatusID, 10);
 
   if (statusIdNum === 4 || task.StatusName === 'Completed') {
@@ -52,6 +50,59 @@ async function validateTaskOwnership(pool, taskId, authUserId) {
   }
 
   return { valid: true, task };
+}
+
+/**
+ * Stop Timer Validator:
+ * - Allowed even when Task is in Review (3) or Completed (4)
+ * - Validates Task exists and is active
+ * - Verifies user is assigned OR has an active running TimeLog for this task
+ * - Verifies the authenticated user owns the active TimeLog
+ */
+async function validateStopTimerEligibility(pool, taskId, authUserId, parsedTimeLogId = null) {
+  const request = pool.request();
+  request.input('TaskId', sql.BigInt, taskId);
+  request.input('AuthUserId', sql.BigInt, authUserId);
+  if (parsedTimeLogId) {
+    request.input('TimeLogId', sql.BigInt, parsedTimeLogId);
+  }
+
+  const queryStr = `
+    SELECT
+      t.TaskID,
+      t.TaskCode,
+      t.TaskName,
+      t.StatusID,
+      ISNULL(st.StatusName, 'Unassigned') AS StatusName,
+      (SELECT CASE WHEN EXISTS (
+         SELECT 1 FROM TaskAssignment ta WHERE ta.TaskID = t.TaskID AND ta.UserID = @AuthUserId
+      ) THEN 1 ELSE 0 END) AS IsAssignedToUser,
+      (SELECT CASE WHEN EXISTS (
+         SELECT 1 FROM TimeLog tl 
+         WHERE tl.TaskID = t.TaskID 
+           AND tl.UserID = @AuthUserId 
+           AND tl.EndTime IS NULL
+           ${parsedTimeLogId ? 'AND tl.TimeLogID = @TimeLogId' : ''}
+      ) THEN 1 ELSE 0 END) AS HasActiveTimeLog
+    FROM TaskMaster t
+    LEFT JOIN StatusMaster st ON t.StatusID = st.StatusId
+    WHERE t.TaskID = @TaskId AND t.IsActive = 1 AND (t.IsDeleted = 0 OR t.IsDeleted IS NULL)
+  `;
+
+  const taskQuery = await request.query(queryStr);
+
+  if (!taskQuery.recordset || taskQuery.recordset.length === 0) {
+    return { valid: false, httpCode: 404, error: 'TASK_NOT_FOUND', message: `Task ${taskId} not found or inactive.` };
+  }
+
+  const task = taskQuery.recordset[0];
+
+  // Must either be currently assigned or have an open active TimeLog
+  if (task.IsAssignedToUser !== 1 && task.HasActiveTimeLog !== 1) {
+    return { valid: false, httpCode: 403, error: 'NOT_TASK_OWNER', message: 'You are not assigned to work on this task and do not own any active session.' };
+  }
+
+  return { valid: true, task, hasActiveTimeLog: task.HasActiveTimeLog === 1 };
 }
 
 // 1. POST /api/time-logs/start (and /resume) - Start an open work session
@@ -166,9 +217,10 @@ async function startTimerSession(req, res) {
 // 2. POST /api/time-logs/stop (and /pause) - Stop/pause an active work session
 async function stopTimerSession(req, res) {
   try {
-    const { taskId } = req.body || {};
+    const { taskId, timeLogId } = req.body || {};
     const parsedTaskId = parseInt(taskId, 10);
     const authUserId = parseInt(req.user?.userId, 10);
+    const parsedTimeLogId = timeLogId ? parseInt(timeLogId, 10) : null;
 
     if (isNaN(parsedTaskId) || parsedTaskId <= 0) {
       return res.status(400).json({ error: 'INVALID_TASK_ID', message: 'taskId must be a valid positive number' });
@@ -176,9 +228,12 @@ async function stopTimerSession(req, res) {
     if (isNaN(authUserId) || authUserId <= 0) {
       return res.status(401).json({ error: 'UNAUTHORIZED', message: 'Invalid authenticated user token' });
     }
+    if (parsedTimeLogId !== null && (isNaN(parsedTimeLogId) || parsedTimeLogId <= 0)) {
+      return res.status(400).json({ error: 'INVALID_TIMELOG_ID', message: 'timeLogId must be a valid positive number' });
+    }
 
     const pool = await sql.connect(config);
-    const check = await validateTaskOwnership(pool, parsedTaskId, authUserId);
+    const check = await validateStopTimerEligibility(pool, parsedTaskId, authUserId, parsedTimeLogId);
     if (!check.valid) {
       return res.status(check.httpCode).json({ error: check.error, message: check.message });
     }
@@ -190,16 +245,55 @@ async function stopTimerSession(req, res) {
       const openReq = new sql.Request(transaction);
       openReq.input('TaskId', sql.BigInt, parsedTaskId);
       openReq.input('UserId', sql.BigInt, authUserId);
+      if (parsedTimeLogId) {
+        openReq.input('TimeLogId', sql.BigInt, parsedTimeLogId);
+      }
 
       const openResult = await openReq.query(`
-        SELECT TOP 1 TimeLogID, StartTime
+        SELECT TOP 1 TimeLogID, TaskID, UserID, StartTime, EndTime, HoursWorked
         FROM TimeLog WITH (UPDLOCK, HOLDLOCK)
-        WHERE TaskID = @TaskId AND UserID = @UserId AND EndTime IS NULL
+        WHERE TaskID = @TaskId 
+          AND UserID = @UserId 
+          AND EndTime IS NULL
+          ${parsedTimeLogId ? 'AND TimeLogID = @TimeLogId' : ''}
         ORDER BY TimeLogID DESC
       `);
 
       if (!openResult.recordset || openResult.recordset.length === 0) {
+        // Concurrency safeguard: check if this session was already stopped by a duplicate/concurrent request
+        const checkClosedReq = new sql.Request(transaction);
+        checkClosedReq.input('TaskId', sql.BigInt, parsedTaskId);
+        checkClosedReq.input('UserId', sql.BigInt, authUserId);
+        if (parsedTimeLogId) {
+          checkClosedReq.input('TimeLogId', sql.BigInt, parsedTimeLogId);
+        }
+
+        const closedResult = await checkClosedReq.query(`
+          SELECT TOP 1 TimeLogID, StartTime, EndTime, HoursWorked
+          FROM TimeLog WITH (UPDLOCK, HOLDLOCK)
+          WHERE TaskID = @TaskId 
+            AND UserID = @UserId
+            ${parsedTimeLogId ? 'AND TimeLogID = @TimeLogId' : ''}
+          ORDER BY TimeLogID DESC
+        `);
+
         await transaction.rollback();
+
+        if (closedResult.recordset && closedResult.recordset.length > 0 && closedResult.recordset[0].EndTime !== null) {
+          return res.status(409).json({
+            error: 'SESSION_ALREADY_STOPPED',
+            message: 'This work session has already been stopped.',
+            timeLog: {
+              timeLogId: closedResult.recordset[0].TimeLogID,
+              taskId: parsedTaskId,
+              userId: authUserId,
+              startTime: closedResult.recordset[0].StartTime,
+              endTime: closedResult.recordset[0].EndTime,
+              hoursWorked: parseFloat(closedResult.recordset[0].HoursWorked)
+            }
+          });
+        }
+
         return res.status(409).json({
           error: 'NO_ACTIVE_TIMELOG',
           message: 'No active work session exists for this task.'
@@ -207,10 +301,12 @@ async function stopTimerSession(req, res) {
       }
 
       const activeLog = openResult.recordset[0];
-      const timeLogId = activeLog.TimeLogID;
+      const targetTimeLogId = activeLog.TimeLogID;
 
       const updateReq = new sql.Request(transaction);
-      updateReq.input('TimeLogId', sql.BigInt, timeLogId);
+      updateReq.input('TimeLogId', sql.BigInt, targetTimeLogId);
+      updateReq.input('TaskId', sql.BigInt, parsedTaskId);
+      updateReq.input('UserId', sql.BigInt, authUserId);
 
       const updateRes = await updateReq.query(`
         DECLARE @Now DATETIME2 = GETDATE();
@@ -227,20 +323,28 @@ async function stopTimerSession(req, res) {
         UPDATE TimeLog
         SET EndTime = @Now,
             HoursWorked = @Hours
-        OUTPUT INSERTED.TimeLogID, INSERTED.StartTime, INSERTED.EndTime, INSERTED.HoursWorked
-        WHERE TimeLogID = @TimeLogId;
+        OUTPUT INSERTED.TimeLogID, INSERTED.TaskID, INSERTED.UserID, INSERTED.StartTime, INSERTED.EndTime, INSERTED.HoursWorked
+        WHERE TimeLogID = @TimeLogId AND TaskID = @TaskId AND UserID = @UserId AND EndTime IS NULL;
       `);
+
+      if (!updateRes.recordset || updateRes.recordset.length === 0) {
+        await transaction.rollback();
+        return res.status(409).json({
+          error: 'SESSION_ALREADY_STOPPED',
+          message: 'Work session was already stopped by another request.'
+        });
+      }
 
       await transaction.commit();
 
       const closed = updateRes.recordset[0];
-      return res.json({
+      return res.status(200).json({
         success: true,
         message: 'Work session stopped successfully',
         timeLog: {
           timeLogId: closed.TimeLogID,
-          taskId: parsedTaskId,
-          userId: authUserId,
+          taskId: closed.TaskID,
+          userId: closed.UserID,
           startTime: closed.StartTime,
           endTime: closed.EndTime,
           hoursWorked: parseFloat(closed.HoursWorked)
@@ -458,14 +562,17 @@ async function getTimeLogSummary(req, res) {
     const actualWorkedHours = Math.round((closedHoursSum + activeHours) * 100) / 100;
     const actualWorkedMinutes = Math.round(actualWorkedHours * 60);
 
-    const baseAllocationHours = task.targetHours ?? task.estimatedHours ?? 0;
+    const isArtistOrQC = req.user?.roleName === 'Artist' || req.user?.roleName === 'QC Artist';
+    const baseAllocationHours = isArtistOrQC
+      ? (task.targetHours || 0)
+      : (task.targetHours ?? task.estimatedHours ?? 0);
     const remainingHours = Math.round((baseAllocationHours - actualWorkedHours) * 100) / 100;
 
     return res.json({
       success: true,
       taskId: parsedTaskId,
-      estimatedHours: task.estimatedHours,
-      estimatedBid: task.estimatedBid,
+      estimatedHours: isArtistOrQC ? null : task.estimatedHours,
+      estimatedBid: isArtistOrQC ? null : task.estimatedBid,
       targetHours: task.targetHours || 0,
       targetBid: task.targetBid || 0,
       actualWorkedHours,

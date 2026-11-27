@@ -74,7 +74,7 @@ export default function ProductionHeadDashboard() {
     fetchDashboardData();
   }, [fetchDashboardData, dateRange, startDate, endDate]);
 
-  const formattedBid = (val?: number) => {
+  const formattedBid = (val?: number | null) => {
     if (val === undefined || val === null) return '0.00 Bid';
     return `${val.toFixed(2)} Bid`;
   };
@@ -190,7 +190,7 @@ export default function ProductionHeadDashboard() {
 
               <Card className="bg-card border-none p-6 shadow-xl">
                 <div className="flex justify-between items-start mb-4">
-                  <p className="text-xs font-bold text-muted-foreground uppercase tracking-wider">TOTAL ESTIMATED BID</p>
+                  <p className="text-xs font-bold text-muted-foreground uppercase tracking-wider">TOTAL ORIGINAL BID</p>
                   <Clock className="w-5 h-5 text-yellow-400" />
                 </div>
                 <h3 className="text-3xl font-headline text-white">{formattedBid(data.kpi.totalEstimatedBid)}</h3>
@@ -199,7 +199,7 @@ export default function ProductionHeadDashboard() {
 
               <Card className="bg-card border-none p-6 shadow-xl">
                 <div className="flex justify-between items-start mb-4">
-                  <p className="text-xs font-bold text-muted-foreground uppercase tracking-wider">ACTUAL WORKED BID</p>
+                  <p className="text-xs font-bold text-muted-foreground uppercase tracking-wider">UTILIZED BID</p>
                   <CheckSquare className="w-5 h-5 text-emerald-400" />
                 </div>
                 <h3 className="text-3xl font-headline text-emerald-400">{formattedBid(data.kpi.totalActualBid)}</h3>
@@ -300,8 +300,8 @@ export default function ProductionHeadDashboard() {
                         <th className="px-6 py-3.5 text-center">Review</th>
                         <th className="px-6 py-3.5 text-center">Rework</th>
                         <th className="px-6 py-3.5 text-center">Completed</th>
-                        <th className="px-6 py-3.5 text-right">Target Bid</th>
-                        <th className="px-6 py-3.5 text-right">Actual Bid</th>
+                        <th className="px-6 py-3.5 text-right">Assigned Bid</th>
+                        <th className="px-6 py-3.5 text-right">Utilized Bid</th>
                         <th className="px-6 py-3.5 text-right">Remaining Bid</th>
                         <th className="px-6 py-3.5 w-36 text-right">Progress</th>
                       </tr>
@@ -375,8 +375,8 @@ export default function ProductionHeadDashboard() {
                           <th className="px-6 py-3.5 text-center">Review</th>
                           <th className="px-6 py-3.5 text-center">Rework</th>
                           <th className="px-6 py-3.5 text-center">Completed</th>
-                          <th className="px-6 py-3.5 text-right">Target Bid</th>
-                          <th className="px-6 py-3.5 text-right">Actual Bid</th>
+                          <th className="px-6 py-3.5 text-right">Assigned Bid</th>
+                          <th className="px-6 py-3.5 text-right">Utilized Bid</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-sidebar-border/60 text-xs">
