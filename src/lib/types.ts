@@ -7,7 +7,7 @@ export type TaskStatus = 'Not Started' | 'Assigned' | 'In Progress' | 'Pending R
 
 export type ReviewStatus = 'Pending' | 'In Review' | 'Changes Requested' | 'Approved';
 
-export type LeaveStatus = 'Pending' | 'Approved' | 'Rejected';
+export type LeaveStatus = 'Pending' | 'Approved' | 'Rejected' | 'Cancelled';
 
 export type Priority = 'Low' | 'Medium' | 'High' | 'Critical';
 
@@ -126,10 +126,95 @@ export interface Version {
 export interface Leave {
   id: string;
   userId: string;
+  supervisorId?: string | null;
+  userName?: string;
+  employeeCode?: string;
+  roleName?: string | null;
+  departmentId?: string | null;
+  departmentName?: string;
   startDate: string;
   endDate: string;
-  type: 'Vacation' | 'Sick' | 'Holiday';
+  totalDays?: number;
+  type: 'Vacation' | 'Sick' | 'Casual' | 'Earned' | 'Holiday' | 'Emergency' | 'Unpaid' | string;
+  reason?: string;
   status: LeaveStatus;
+  remarks?: string | null;
+  approvedBy?: string | null;
+  approvedByName?: string | null;
+  approvedDate?: string | null;
+  rejectedBy?: string | null;
+  rejectedByName?: string | null;
+  rejectedDate?: string | null;
+  cancelledBy?: string | null;
+  cancelledByName?: string | null;
+  cancelledDate?: string | null;
+  createdDate?: string | null;
+  modifiedDate?: string | null;
+  canApprove?: boolean;
+  canReject?: boolean;
+  canCancel?: boolean;
+}
+
+export interface LeaveSummary {
+  total: number;
+  pending: number;
+  approved: number;
+  rejected: number;
+  cancelled: number;
+}
+
+export interface LeaveListParams {
+  scope?: 'all' | 'team' | 'mine';
+  status?: string;
+  leaveType?: string;
+  departmentId?: string;
+  userId?: string;
+  search?: string;
+  fromDate?: string;
+  toDate?: string;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface LeaveListResponse {
+  success: boolean;
+  items: Leave[];
+  totalCount: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  summary: LeaveSummary;
+  scope: {
+    userId: string;
+    roleName: string;
+    departmentId: string | null;
+    departmentName: string | null;
+    canApprove: boolean;
+    canViewAllDepartments: boolean;
+  };
+}
+
+export interface LeaveFilterOptionsResponse {
+  success: boolean;
+  departments: Array<{ id: string; name: string }>;
+  employees: Array<{
+    id: string;
+    fullName: string;
+    employeeCode: string;
+    departmentId: string | null;
+    departmentName: string;
+    roleName: string;
+  }>;
+  leaveTypes: string[];
+  statuses: LeaveStatus[];
+  scope: {
+    userId: string;
+    roleName: string;
+    departmentId: string | null;
+    departmentName: string | null;
+    canApprove: boolean;
+    canViewAllDepartments: boolean;
+  };
 }
 
 export interface Notification {

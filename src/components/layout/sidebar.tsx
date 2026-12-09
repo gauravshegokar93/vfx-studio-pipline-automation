@@ -17,7 +17,8 @@ import {
   Calendar,
   Gauge,
   Settings,
-  ShieldCheck
+  ShieldCheck,
+  Activity
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
@@ -31,6 +32,7 @@ interface NavItem {
   icon: React.ElementType;
   href: string;
   permission?: string;
+  roles?: string[];
 }
 
 interface NavSection {
@@ -53,6 +55,17 @@ export function AppSidebar({ activePath }: { activePath?: string } = {}) {
     'User';
   const avatarInitial = displayName.charAt(0).toUpperCase();
 
+  const effectiveRole = (currentUser as any)?.roleName || (currentUser as any)?.role || authRole || '';
+  const isLeaveManagerRole = [
+    'Super Admin',
+    'Admin',
+    'Production Head',
+    'Project Manager',
+    'Department Supervisor',
+    'Team Lead',
+    'Lead',
+  ].includes(effectiveRole);
+
   const navSections: NavSection[] = [
     {
       title: 'MAIN',
@@ -70,19 +83,53 @@ export function AppSidebar({ activePath }: { activePath?: string } = {}) {
         { label: 'Department Queue', icon: LayoutList, href: '/department-queue', permission: 'departments.view' },
         { label: 'Department Progress', icon: Gauge, href: '/department-progress', permission: 'workspace.production_head' },
         { label: 'Artist Allocation', icon: Users, href: '/workload', permission: 'artists.view' },
+        { label: 'Artist Monitoring', icon: Activity, href: '/artist-monitoring', roles: ['Super Admin', 'Admin', 'Production Head', 'Team Lead', 'Lead'] },
       ],
     },
     {
       title: 'REPORTS',
       items: [
         { label: 'Analytics', icon: BarChart3, href: '/analytics', permission: 'reports.view' },
+        {
+          label: 'Resource Reports',
+          icon: Gauge,
+          href: '/resource-reports',
+          permission: 'reports.view',
+          roles: [
+            'Super Admin',
+            'Admin',
+            'Production Head',
+            'Project Manager',
+            'Department Supervisor',
+            'Team Lead',
+            'Lead',
+            'Artist',
+            'QC Artist',
+          ],
+        },
       ],
     },
     {
       title: 'ADMIN / SYSTEM',
       items: [
         { label: 'Staff Directory', icon: ShieldCheck, href: '/users', permission: 'users.view' },
-        { label: 'Leave Requests', icon: Calendar, href: '/leaves', permission: 'leave.approve' },
+        {
+          label: isLeaveManagerRole ? 'Leave Management' : 'Leave Requests',
+          icon: Calendar,
+          href: '/leaves',
+          permission: 'leave.view',
+          roles: [
+            'Super Admin',
+            'Admin',
+            'Production Head',
+            'Project Manager',
+            'Department Supervisor',
+            'Team Lead',
+            'Lead',
+            'Artist',
+            'QC Artist',
+          ],
+        },
       ],
     },
   ];
@@ -96,8 +143,19 @@ export function AppSidebar({ activePath }: { activePath?: string } = {}) {
         return false;
       }
     }
+    if (item.roles && item.roles.length > 0 && item.permission) {
+      return (
+        effectiveRole === 'Super Admin' ||
+        effectiveRole === 'Admin' ||
+        item.roles.includes(effectiveRole) ||
+        userPermissions.includes(item.permission)
+      );
+    }
+    if (item.roles && item.roles.length > 0) {
+      return item.roles.includes(effectiveRole);
+    }
     if (!item.permission) return true;
-    if (authRole === 'Super Admin' || authRole === 'Admin') return true;
+    if (effectiveRole === 'Super Admin' || effectiveRole === 'Admin') return true;
     return userPermissions.includes(item.permission);
   };
 

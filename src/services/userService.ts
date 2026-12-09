@@ -1,4 +1,4 @@
-import { Leave } from '@/lib/types';
+import { Leave, LeaveFilterOptionsResponse, LeaveListParams, LeaveListResponse } from '@/lib/types';
 import { apiClient } from './apiClient';
 
 export const userService = {
@@ -12,6 +12,20 @@ export const userService = {
     }
   },
 
+  submitLeaveRequest: async (leave: {
+    leaveType: string;
+    fromDate: string;
+    toDate: string;
+    reason: string;
+  }): Promise<{ success: boolean; message?: string; leaveId?: string; item?: Leave | null }> => {
+    try {
+      const res = await apiClient.post('/leaves', leave);
+      return res.data;
+    } catch (e: any) {
+      throw new Error(e.response?.data?.message || 'Failed to submit leave request');
+    }
+  },
+
   getLeaves: async (): Promise<Leave[]> => {
     try {
       const res = await apiClient.get('/leaves');
@@ -22,6 +36,45 @@ export const userService = {
     }
   },
 
+  getLeavesPaged: async (params: LeaveListParams = {}): Promise<LeaveListResponse> => {
+    try {
+      const searchParams = new URLSearchParams();
+      if (params.scope) searchParams.set('scope', params.scope);
+      if (params.status && params.status !== 'ALL') searchParams.set('status', params.status);
+      if (params.leaveType && params.leaveType !== 'ALL') searchParams.set('leaveType', params.leaveType);
+      if (params.departmentId && params.departmentId !== 'ALL') searchParams.set('departmentId', params.departmentId);
+      if (params.userId && params.userId !== 'ALL') searchParams.set('userId', params.userId);
+      if (params.search?.trim()) searchParams.set('search', params.search.trim());
+      if (params.fromDate) searchParams.set('fromDate', params.fromDate);
+      if (params.toDate) searchParams.set('toDate', params.toDate);
+      if (params.page) searchParams.set('page', String(params.page));
+      if (params.pageSize) searchParams.set('pageSize', String(params.pageSize));
+      const qs = searchParams.toString();
+      const res = await apiClient.get(qs ? `/leaves?${qs}` : '/leaves');
+      return res.data;
+    } catch (e: any) {
+      throw new Error(e.response?.data?.message || 'Failed to load leave requests');
+    }
+  },
+
+  getLeaveFilterOptions: async (): Promise<LeaveFilterOptionsResponse> => {
+    try {
+      const res = await apiClient.get('/leaves/filters');
+      return res.data;
+    } catch (e: any) {
+      throw new Error(e.response?.data?.message || 'Failed to load leave filters');
+    }
+  },
+
+  getLeaveById: async (id: string): Promise<Leave> => {
+    try {
+      const res = await apiClient.get(`/leaves/${id}`);
+      return res.data.item;
+    } catch (e: any) {
+      throw new Error(e.response?.data?.message || 'Failed to load leave details');
+    }
+  },
+
   updateLeaveStatus: async (id: string, status: string, remarks?: string): Promise<boolean> => {
     try {
       await apiClient.put(`/leaves/${id}/status`, { status, remarks });
@@ -29,6 +82,31 @@ export const userService = {
     } catch (e) {
       console.error(e);
       return false;
+    }
+  },
+
+  updateLeaveStatusWithResult: async (
+    id: string,
+    status: 'Approved' | 'Rejected' | 'Cancelled',
+    remarks?: string
+  ): Promise<{ success: boolean; message?: string; item?: Leave | null }> => {
+    try {
+      const res = await apiClient.put(`/leaves/${id}/status`, { status, remarks });
+      return res.data;
+    } catch (e: any) {
+      throw new Error(e.response?.data?.message || 'Failed to update leave status');
+    }
+  },
+
+  cancelLeaveRequest: async (
+    id: string,
+    remarks?: string
+  ): Promise<{ success: boolean; message?: string; item?: Leave | null }> => {
+    try {
+      const res = await apiClient.post(`/leaves/${id}/cancel`, { remarks });
+      return res.data;
+    } catch (e: any) {
+      throw new Error(e.response?.data?.message || 'Failed to cancel leave request');
     }
   },
 
