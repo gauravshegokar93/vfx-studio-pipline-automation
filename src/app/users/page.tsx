@@ -1,7 +1,8 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { AppSidebar } from '@/components/layout/sidebar';
+import { usePersistentPageState, useScrollRestoration } from '@/hooks/usePersistentPageState';
 import { useLuminaStore } from '@/lib/store';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -211,13 +212,33 @@ export default function UserManagementPage() {
     fetchUsers, fetchRoles, fetchPermissions, fetchDepartments, fetchTeams, toggleUserStatus
   } = useLuminaStore();
 
-  const [searchTerm, setSearchTerm] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
-  const [deptFilter, setDeptFilter] = useState('all');
-  const [teamFilter, setTeamFilter] = useState('all');
-  const [roleFilter, setRoleFilter] = useState('all');
+  const {
+    state: filterState,
+    updateFields: updateFilterState,
+    resetState: resetFilterState,
+    hydrated,
+  } = usePersistentPageState({
+    pageKey: '/users',
+    urlKeys: ['activeTab', 'statusFilter', 'deptFilter', 'teamFilter', 'roleFilter'],
+    defaults: {
+      searchTerm: '',
+      statusFilter: 'all' as 'all' | 'active' | 'inactive',
+      deptFilter: 'all',
+      teamFilter: 'all',
+      roleFilter: 'all',
+      activeTab: 'registry',
+    },
+  });
+
+  const { searchTerm, statusFilter, deptFilter, teamFilter, roleFilter, activeTab } = filterState;
+  const setSearchTerm = (val: string) => updateFilterState({ searchTerm: val });
+  const setStatusFilter = (val: 'all' | 'active' | 'inactive') => updateFilterState({ statusFilter: val });
+  const setDeptFilter = (val: string) => updateFilterState({ deptFilter: val, teamFilter: 'all' });
+  const setTeamFilter = (val: string) => updateFilterState({ teamFilter: val });
+  const setRoleFilter = (val: string) => updateFilterState({ roleFilter: val });
+  const setActiveTab = (val: string) => updateFilterState({ activeTab: val });
+  const tableContainerRef = useRef<HTMLDivElement | null>(null);
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState('registry');
 
   // Org cascade state for Create form
   const [formData, setFormData] = useState({
@@ -280,6 +301,12 @@ export default function UserManagementPage() {
     };
     load();
   }, [fetchUsers, fetchRoles, fetchPermissions, fetchDepartments, fetchTeams]);
+
+  useScrollRestoration({
+    pageKey: '/users',
+    isReady: hydrated && !loading,
+    tableRef: tableContainerRef,
+  });
 
   const loadAllTeams = useCallback(async () => {
     try {
@@ -667,7 +694,7 @@ export default function UserManagementPage() {
   return (
     <div className="flex h-screen bg-background overflow-hidden">
       <AppSidebar />
-      <main className="flex-1 overflow-y-auto scrollbar-hide">
+      <main data-app-scroll-container="main" className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden scrollbar-hide">
         <div className="p-8 space-y-8">
           <div className="flex justify-between items-end">
             <div>
@@ -749,7 +776,7 @@ export default function UserManagementPage() {
                     </Select>
 
                     {/* Dept filter */}
-                    <Select value={deptFilter} onValueChange={(val) => { setDeptFilter(val); setTeamFilter(''); }}>
+                    <Select value={deptFilter} onValueChange={(val) => setDeptFilter(val)}>
                       <SelectTrigger className="w-44 bg-sidebar border-none text-xs font-bold">
                         <SelectValue placeholder="All Departments" />
                       </SelectTrigger>
@@ -774,6 +801,18 @@ export default function UserManagementPage() {
                       </SelectContent>
                     </Select>
 
+                    {(searchTerm || statusFilter !== 'all' || roleFilter !== 'all' || deptFilter !== 'all' || teamFilter !== 'all') && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => resetFilterState({ activeTab })}
+                        className="h-9 text-xs border-sidebar-border"
+                      >
+                        Clear Filters
+                      </Button>
+                    )}
+
                     <Badge variant="outline" className="border-sidebar-border ml-auto">
                       {filteredUsers.length} staff in scope
                     </Badge>
@@ -783,16 +822,20 @@ export default function UserManagementPage() {
                 {loading ? (
                   <div className="p-12 text-center text-muted-foreground">Loading staff directory...</div>
                 ) : (
-                  <Table>
-                    <TableHeader className="bg-sidebar-accent/50">
-                      <TableRow className="border-sidebar-border h-12">
-                        <TableHead className="pl-6">Employee</TableHead>
+                  <Table
+                    containerRef={tableContainerRef}
+                    dataTableScrollId="users-directory-table"
+                    containerClassName="max-h-[65vh]"
+                  >
+                    <TableHeader sticky className="bg-[#1b1e25] border-b border-sidebar-border">
+                      <TableRow className="border-sidebar-border h-11 hover:bg-transparent">
+                        <TableHead className="pl-6 sticky left-0 z-30 bg-[#1b1e25] border-r border-[#262932] shadow-[4px_0_8px_rgba(0,0,0,0.35)]">Employee</TableHead>
                         <TableHead>Role</TableHead>
                         <TableHead>Department</TableHead>
                         <TableHead>Team</TableHead>
                         <TableHead>Reporting Lead</TableHead>
                         <TableHead>Status</TableHead>
-                        <TableHead className="pr-6 text-right">Actions</TableHead>
+                        <TableHead className="pr-6 text-right sticky right-0 z-30 bg-[#1b1e25] border-l border-[#262932] shadow-[-4px_0_8px_rgba(0,0,0,0.35)]">Actions</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
@@ -803,8 +846,8 @@ export default function UserManagementPage() {
                           </TableCell>
                         </TableRow>
                       ) : filteredUsers.map(u => (
-                        <TableRow key={u.userId || (u as any).id} className="border-sidebar-border hover:bg-sidebar-accent/10 h-16 transition-colors">
-                          <TableCell className="pl-6">
+                        <TableRow key={u.userId || (u as any).id} className="group border-sidebar-border bg-[#12141a] hover:bg-[#1a1d25] h-16 transition-colors">
+                          <TableCell className="pl-6 sticky left-0 z-10 bg-[#12141a] group-hover:bg-[#1a1d25] border-r border-[#262932] shadow-[4px_0_8px_rgba(0,0,0,0.35)]">
                             <div className="flex items-center gap-3">
                               <div className="w-9 h-9 rounded-lg bg-sidebar-accent flex items-center justify-center font-bold text-crimson">
                                 {(u.fullName || (u as any).name)?.charAt(0)?.toUpperCase()}
@@ -839,7 +882,7 @@ export default function UserManagementPage() {
                               {(u.isActive || (u as any).IsActive) ? 'Active' : 'Inactive'}
                             </Badge>
                           </TableCell>
-                          <TableCell className="pr-6 text-right">
+                          <TableCell className="pr-6 text-right sticky right-0 z-10 bg-[#12141a] group-hover:bg-[#1a1d25] border-l border-[#262932] shadow-[-4px_0_8px_rgba(0,0,0,0.35)]">
                             <div className="flex justify-end gap-1 items-center">
                               {isPH && (
                                 <Button size="sm" variant="outline" className="border-sidebar-border bg-sidebar text-xs"

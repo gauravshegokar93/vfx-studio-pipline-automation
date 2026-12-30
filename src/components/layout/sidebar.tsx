@@ -1,24 +1,27 @@
 
 "use client";
 
-import React, { useState } from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import {
   LayoutDashboard,
   Layers,
   CheckSquare,
-  Users,
   BarChart3,
   LogOut,
   Search,
+  X,
   Table as TableIcon,
   LayoutList,
   Calendar,
   Gauge,
   Settings,
   ShieldCheck,
-  Activity
+  Activity,
+  Building2,
+  Send,
+  ClipboardCheck
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
@@ -26,6 +29,7 @@ import { useLuminaStore } from '@/lib/store';
 import { useAuth } from '@/context/AuthContext';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { NotificationBell } from '@/components/layout/notifications';
+import { getActiveUserScopeId } from '@/lib/page-state';
 
 interface NavItem {
   label: string;
@@ -45,7 +49,32 @@ export function AppSidebar({ activePath }: { activePath?: string } = {}) {
   const router = useRouter();
   const { currentUser } = useLuminaStore();
   const { role: authRole, logout } = useAuth();
-  const [searchQuery, setSearchQuery] = useState('');
+  const [searchQuery, setSearchQueryState] = useState('');
+  const navRef = useRef<HTMLElement | null>(null);
+
+  useLayoutEffect(() => {
+    try {
+      const uid = getActiveUserScopeId();
+      if (uid === 'anon') return;
+      const savedQuery = window.sessionStorage.getItem(`vfx-erp-sidebar:v1:${uid}:search`);
+      if (savedQuery !== null) setSearchQueryState(savedQuery);
+      const savedScroll = window.sessionStorage.getItem(`vfx-erp-sidebar:v1:${uid}:scroll`);
+      if (savedScroll !== null && navRef.current) {
+        const y = Number(savedScroll);
+        if (Number.isFinite(y) && y > 0) navRef.current.scrollTop = y;
+      }
+    } catch {}
+  }, []);
+
+  const setSearchQuery = (val: string) => {
+    setSearchQueryState(val);
+    try {
+      const uid = getActiveUserScopeId();
+      if (uid === 'anon') return;
+      if (val) window.sessionStorage.setItem(`vfx-erp-sidebar:v1:${uid}:search`, val);
+      else window.sessionStorage.removeItem(`vfx-erp-sidebar:v1:${uid}:search`);
+    } catch {}
+  };
 
   const displayName =
     currentUser?.name ??
@@ -79,10 +108,9 @@ export function AppSidebar({ activePath }: { activePath?: string } = {}) {
       title: 'PRODUCTION',
       items: [
         { label: 'My Tasks', icon: CheckSquare, href: '/tasks', permission: 'tasks.view' },
-        { label: 'Review Queue', icon: CheckSquare, href: '/reviews', permission: 'tasks.approve' },
-        { label: 'Department Queue', icon: LayoutList, href: '/department-queue', permission: 'departments.view' },
+        { label: 'Review Queue', icon: CheckSquare, href: '/reviews', roles: ['Super Admin', 'Admin', 'Production Head', 'Project Manager', 'Department Supervisor', 'Team Lead', 'Lead', 'QC Artist', 'Artist'] },
+        { label: 'Department Task', icon: LayoutList, href: '/department-queue', permission: 'departments.view' },
         { label: 'Department Progress', icon: Gauge, href: '/department-progress', permission: 'workspace.production_head' },
-        { label: 'Artist Allocation', icon: Users, href: '/workload', permission: 'artists.view' },
         { label: 'Artist Monitoring', icon: Activity, href: '/artist-monitoring', roles: ['Super Admin', 'Admin', 'Production Head', 'Team Lead', 'Lead'] },
       ],
     },
@@ -91,7 +119,7 @@ export function AppSidebar({ activePath }: { activePath?: string } = {}) {
       items: [
         { label: 'Analytics', icon: BarChart3, href: '/analytics', permission: 'reports.view' },
         {
-          label: 'Resource Reports',
+          label: 'Reports',
           icon: Gauge,
           href: '/resource-reports',
           permission: 'reports.view',
@@ -103,8 +131,6 @@ export function AppSidebar({ activePath }: { activePath?: string } = {}) {
             'Department Supervisor',
             'Team Lead',
             'Lead',
-            'Artist',
-            'QC Artist',
           ],
         },
       ],
@@ -138,12 +164,18 @@ export function AppSidebar({ activePath }: { activePath?: string } = {}) {
   const userPermissions = (currentUser as any)?.permissions || [];
 
   const isItemVisible = (item: NavItem) => {
+    if (item.href === '/resource-reports' && (effectiveRole === 'Artist' || effectiveRole === 'QC Artist')) {
+      return false;
+    }
     if (searchQuery.trim() !== '') {
       if (!item.label.toLowerCase().includes(searchQuery.toLowerCase())) {
         return false;
       }
     }
     if (item.roles && item.roles.length > 0 && item.permission) {
+      if (item.roles.length === 1 && item.roles[0] === 'Super Admin') {
+        return effectiveRole === 'Super Admin';
+      }
       return (
         effectiveRole === 'Super Admin' ||
         effectiveRole === 'Admin' ||
@@ -160,9 +192,9 @@ export function AppSidebar({ activePath }: { activePath?: string } = {}) {
   };
 
   return (
-    <div className="flex flex-col h-screen w-64 bg-sidebar text-sidebar-foreground border-r border-sidebar-border overflow-hidden shrink-0 select-none">
+    <div className="flex flex-col sticky top-0 h-screen w-64 bg-sidebar text-sidebar-foreground border-r border-sidebar-border overflow-hidden shrink-0 select-none z-30">
       {/* Top Logo */}
-      <div className="p-5 flex items-center justify-between border-b border-sidebar-border/40">
+      <div className="p-5 flex items-center justify-between border-b border-sidebar-border/40 shrink-0">
         <div className="flex items-center gap-3">
           <div className="w-8 h-8 bg-sidebar-accent rounded-md flex items-center justify-center shadow-md overflow-hidden p-1">
             <img src="/favicon.ico" alt="SM Rolling FX Logo" className="w-full h-full object-contain" />
@@ -174,7 +206,7 @@ export function AppSidebar({ activePath }: { activePath?: string } = {}) {
       </div>
 
       {/* Search Input */}
-      <div className="px-4 pt-4 pb-2">
+      <div className="px-4 pt-4 pb-2 shrink-0">
         <div className="relative">
           <Search className="absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
           <input
@@ -182,13 +214,34 @@ export function AppSidebar({ activePath }: { activePath?: string } = {}) {
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search..."
-            className="w-full bg-sidebar-accent/70 border border-sidebar-border/30 rounded-md py-2 pl-9 pr-4 text-sm text-white placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-crimson transition-all duration-200"
+            className="w-full bg-sidebar-accent/70 border border-sidebar-border/30 rounded-md py-2 pl-9 pr-8 text-sm text-white placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-crimson transition-all duration-200"
           />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              aria-label="Clear sidebar search"
+              className="absolute right-2.5 top-2.5 text-muted-foreground hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
         </div>
       </div>
 
       {/* Navigation Sections */}
-      <nav className="flex-1 px-3 py-3 space-y-6 overflow-y-auto scrollbar-hide">
+      <nav
+        ref={navRef}
+        onScroll={(e) => {
+          try {
+            const uid = getActiveUserScopeId();
+            if (uid !== 'anon') {
+              window.sessionStorage.setItem(`vfx-erp-sidebar:v1:${uid}:scroll`, String(e.currentTarget.scrollTop));
+            }
+          } catch {}
+        }}
+        className="flex-1 px-3 py-3 space-y-6 overflow-y-auto scrollbar-hide"
+      >
         {navSections.map((section) => {
           const visibleItems = section.items.filter(isItemVisible);
           if (visibleItems.length === 0) return null;

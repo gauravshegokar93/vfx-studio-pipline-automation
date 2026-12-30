@@ -13,7 +13,6 @@ import {
   Info,
   Loader2,
   ShieldAlert,
-  Users,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -132,7 +131,6 @@ export function SortableTh({
 export function ReportWindowBanner({
   windowMeta,
   scope,
-  rolePopulation,
   training,
   extraNote,
 }: {
@@ -160,16 +158,6 @@ export function ReportWindowBanner({
             {windowMeta.isTruncatedToMtd && (
               <span className="text-muted-foreground">(capped at {windowMeta.asOfDate})</span>
             )}
-          </Badge>
-        )}
-
-        {rolePopulation && (
-          <Badge variant="outline" className="bg-sidebar border-sidebar-border text-zinc-200 gap-1.5 py-1">
-            <Users className="w-3.5 h-3.5 text-blue-400" />
-            <span>
-              Population:{' '}
-              <strong>{rolePopulation === 'artists_and_leads' ? 'Artists + Leads' : 'Artists Only'}</strong>
-            </span>
           </Badge>
         )}
 

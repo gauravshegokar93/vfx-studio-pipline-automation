@@ -1,44 +1,105 @@
 "use client";
 
 import React, { useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, Coffee, PauseCircle, TrendingUp, Users } from 'lucide-react';
-import { Badge } from '@/components/ui/badge';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Calendar, FileSpreadsheet, Layers, Loader2, RotateCcw, Search, UserCheck } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { resourceReportService } from '@/services/resourceReportService';
 import {
-  RemainingBidCell,
-  ReportWindowBanner,
-  ServerPaginationBar,
+  EmptyReportState,
+  LoadingReportState,
+  ReportErrorAlert,
   SortableTh,
-  fmtInt,
   fmtNum,
-  fmtPct,
 } from '../ResourceReportUtils';
-import type { ArtistEfficiencyItem, ArtistEfficiencyResponse } from '@/types/resourceReports';
+import type {
+  ArtistEfficiencyItem,
+  ArtistEfficiencyResponse,
+  ReportScopeLevel,
+  ResourceReportFilterOptions,
+  ResourceReportFilterState,
+} from '@/types/resourceReports';
 
 interface Props {
-  data: ArtistEfficiencyResponse;
-  onPageChange: (page: number) => void;
-  onPageSizeChange: (pageSize: number) => void;
+  data: ArtistEfficiencyResponse | null;
+  loading: boolean;
+  error: string | null;
+  filters: ResourceReportFilterState;
+  filterOptions: ResourceReportFilterOptions | null;
+  scope: ReportScopeLevel;
+  authorizedDepartmentId: number | null;
+  onUpdateFilters: (patch: Partial<ResourceReportFilterState>) => void;
+  onClearFilters: () => void;
+  onRetry: () => void;
+  onExportError: (msg: string | null) => void;
 }
 
-export function ArtistEfficiencyView({ data, onPageChange, onPageSizeChange }: Props) {
-  const [expandedArtists, setExpandedArtists] = useState<Record<number, boolean>>({});
-  const [showDeptSummary, setShowDeptSummary] = useState(true);
+const EXCEL_DEPTS = ['CG', 'Comp', 'Paint', 'Roto'];
+
+export function ArtistEfficiencyView({
+  data,
+  loading,
+  error,
+  filters,
+  filterOptions,
+  scope,
+  authorizedDepartmentId,
+  onUpdateFilters,
+  onClearFilters,
+  onRetry,
+  onExportError,
+}: Props) {
   const [sortKey, setSortKey] = useState<string>('artistName');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
+  const [exporting, setExporting] = useState(false);
 
-  const g = data.grandTotal;
+  const isDepartmentLocked = scope !== 'studio' && authorizedDepartmentId !== null;
+  const isArtistLocked = scope === 'self';
+
+  const departmentOptions = useMemo(() => {
+    const allDepts = filterOptions?.departments || [];
+    const ordered = EXCEL_DEPTS
+      .map((name) => allDepts.find((d) => d.departmentName.toLowerCase() === name.toLowerCase()))
+      .filter((d): d is NonNullable<typeof d> => Boolean(d));
+    if (ordered.length > 0) return ordered;
+    return allDepts;
+  }, [filterOptions?.departments]);
+
+  const dateMode: 'all' | 'single' | 'range' = useMemo(() => {
+    if (filters.dateRange === 'custom' && filters.startDate && filters.endDate) {
+      return filters.startDate === filters.endDate ? 'single' : 'range';
+    }
+    return 'all';
+  }, [filters.dateRange, filters.startDate, filters.endDate]);
+
+  const handleDateModeChange = (mode: 'all' | 'single' | 'range') => {
+    if (mode === 'all') {
+      onUpdateFilters({ dateRange: 'all', startDate: '', endDate: '', month: 'all', year: 'all' });
+      return;
+    }
+    const todayYmd = new Date().toISOString().slice(0, 10);
+    if (mode === 'single') {
+      const target = filters.startDate || todayYmd;
+      onUpdateFilters({ dateRange: 'custom', startDate: target, endDate: target, month: 'all', year: 'all' });
+      return;
+    }
+    const from = filters.startDate || `${todayYmd.slice(0, 7)}-01`;
+    const to = filters.endDate && filters.endDate >= from ? filters.endDate : todayYmd;
+    onUpdateFilters({ dateRange: 'custom', startDate: from, endDate: to, month: 'all', year: 'all' });
+  };
 
   const handleSort = (key: string) => {
     if (sortKey === key) setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
     else {
       setSortKey(key);
-      setSortDir(key === 'artistName' || key === 'departmentName' || key === 'leadName' ? 'asc' : 'desc');
+      setSortDir(key === 'artistName' ? 'asc' : 'desc');
     }
   };
 
   const sortedItems = useMemo<ArtistEfficiencyItem[]>(() => {
-    const arr = [...(data.items || [])];
+    const arr = [...(data?.items || [])];
     arr.sort((a: any, b: any) => {
       const av = a[sortKey];
       const bv = b[sortKey];
@@ -49,276 +110,371 @@ export function ArtistEfficiencyView({ data, onPageChange, onPageSizeChange }: P
       return String(av).localeCompare(String(bv)) * factor;
     });
     return arr;
-  }, [data.items, sortKey, sortDir]);
+  }, [data?.items, sortKey, sortDir]);
 
-  const toggleExpand = (artistId: number) => {
-    setExpandedArtists((prev) => ({ ...prev, [artistId]: !prev[artistId] }));
+  const handleExportExcel = async () => {
+    setExporting(true);
+    onExportError(null);
+    try {
+      await resourceReportService.downloadExport('artist-efficiency', 'xlsx', filters, filterOptions);
+    } catch (err: any) {
+      onExportError(err?.message || 'Failed to export Artist Efficiency Excel.');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const hasActiveFilters =
+    (!isDepartmentLocked && filters.departmentId !== 'all') ||
+    filters.leadId !== 'all' ||
+    filters.dateRange !== 'all' ||
+    filters.search.trim() !== '';
+
+  const g = data?.grandTotal;
+
+  const fmtEff = (val: number | null | undefined) => {
+    if (val === null || val === undefined || !Number.isFinite(Number(val))) return 'N/A';
+    return `${Number(val).toFixed(2)}%`;
+  };
+
+  const fmtLeaves = (val: number | null | undefined) => {
+    if (val === null || val === undefined || !Number.isFinite(Number(val))) return 'N/A';
+    const n = Math.round(Number(val) * 100) / 100;
+    return Number.isInteger(n) ? String(n) : n.toFixed(2).replace(/0+$/, '');
+  };
+
+  const fmtDaily = (val: number | null | undefined) => {
+    if (val === null || val === undefined || !Number.isFinite(Number(val))) return '—';
+    const n = Math.round(Number(val) * 100) / 100;
+    return Number.isInteger(n) ? String(n) : n.toFixed(2).replace(/0+$/, '');
   };
 
   return (
-    <div className="space-y-5">
-      <ReportWindowBanner
-        windowMeta={data.window}
-        scope={data.scope}
-        rolePopulation={data.rolePopulation}
-        training={data.training}
-        extraNote="Efficiency % = (Earned Target Bid from Completed Assignments ÷ Productive TimeLog Bids on Completed Assignments) × 100. Capacity Util % = (Period Utilized Bid ÷ Net Daily Availability Bid) × 100."
-      />
+    <div className="space-y-4">
+      {/* Dedicated Filter Bar matching Excel Reference */}
+      <Card className="bg-card/85 border-sidebar-border shadow-lg">
+        <CardContent className="p-3.5">
+          <div className="flex flex-wrap items-end gap-3 justify-between">
+            <div className="flex flex-wrap items-end gap-3 flex-1 min-w-0">
+              {/* Department Filter: All / CG / Comp / Paint / Roto */}
+              <div className="space-y-1 w-44">
+                <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1">
+                  <Layers className="w-3 h-3" /> Department {isDepartmentLocked && '(Locked)'}
+                </label>
+                <Select
+                  value={isDepartmentLocked ? String(authorizedDepartmentId) : filters.departmentId}
+                  disabled={isDepartmentLocked}
+                  onValueChange={(val) => onUpdateFilters({ departmentId: val, stageId: 'all' })}
+                >
+                  <SelectTrigger className="h-9 text-xs bg-sidebar border-sidebar-border text-white" data-testid="ae-dept-filter">
+                    <SelectValue placeholder="All" />
+                  </SelectTrigger>
+                  <SelectContent className="bg-card border-sidebar-border text-white text-xs">
+                    {!isDepartmentLocked && <SelectItem value="all">All</SelectItem>}
+                    {departmentOptions.map((d) => (
+                      <SelectItem key={d.id} value={String(d.id)}>
+                        {d.departmentName}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
 
-      {/* KPI Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-3">
-        <Card className="bg-card border-sidebar-border p-4">
-          <p className="text-[10px] font-bold uppercase text-muted-foreground">Eligible Resources</p>
-          <p className="text-2xl font-headline text-white mt-1">{g.artistCount}</p>
-          <p className="text-[11px] text-muted-foreground">Work Days: {g.workingDays}</p>
-        </Card>
-        <Card className="bg-card border-sidebar-border p-4">
-          <p className="text-[10px] font-bold uppercase text-muted-foreground">Availability Bid</p>
-          <p className="text-2xl font-headline text-white mt-1">{fmtNum(g.totalDailyAvailabilityBid)}</p>
-          <p className="text-[11px] text-amber-300">Leaves: {g.approvedLeaveDays} days</p>
-        </Card>
-        <Card className="bg-card border-sidebar-border p-4">
-          <p className="text-[10px] font-bold uppercase text-blue-400">Assigned Bid</p>
-          <p className="text-2xl font-headline text-blue-400 mt-1">{fmtNum(g.assignedBid)}</p>
-        </Card>
-        <Card className="bg-card border-sidebar-border p-4">
-          <p className="text-[10px] font-bold uppercase text-crimson">Utilized Bid</p>
-          <p className="text-2xl font-headline text-crimson mt-1">{fmtNum(g.utilizedBid)}</p>
-        </Card>
-        <Card className="bg-card border-sidebar-border p-4">
-          <p className="text-[10px] font-bold uppercase text-emerald-400">Remaining Bid</p>
-          <p className={`text-2xl font-headline mt-1 ${g.remainingBid < 0 ? 'text-red-400' : 'text-emerald-400'}`}>
-            {fmtNum(g.remainingBid)}
-          </p>
-          <p className="text-[11px] text-red-300">{g.overUtilizedArtistsCount} over-utilized</p>
-        </Card>
-        <Card className="bg-card border-sidebar-border p-4">
-          <p className="text-[10px] font-bold uppercase text-sky-400">Capacity Util %</p>
-          <p className="text-2xl font-headline text-sky-300 mt-1">{fmtPct(g.capacityUtilizationPct)}</p>
-          <p className="text-[11px] text-muted-foreground">{g.unusedCapacityArtistsCount} unused cap</p>
-        </Card>
-        <Card className="bg-card border-sidebar-border p-4">
-          <p className="text-[10px] font-bold uppercase text-emerald-400">Efficiency %</p>
-          <p className="text-2xl font-headline text-emerald-300 mt-1">{fmtPct(g.efficiencyPct)}</p>
-          <p className="text-[11px] text-muted-foreground">Earned: {fmtNum(g.earnedTargetBid)}</p>
-        </Card>
-        <Card className="bg-card border-sidebar-border p-4">
-          <p className="text-[10px] font-bold uppercase text-muted-foreground">Break / Idle</p>
-          <p className="text-sm font-mono text-zinc-200 mt-1.5 flex items-center gap-1">
-            <Coffee className="w-3.5 h-3.5 text-sky-400" /> {fmtNum(g.breakHours)}h
-          </p>
-          <p className="text-sm font-mono text-zinc-200 flex items-center gap-1">
-            <PauseCircle className="w-3.5 h-3.5 text-orange-400" /> {fmtNum(g.idleHours)}h
-          </p>
-        </Card>
-      </div>
+              {/* Lead Filter: All / individual authorized Team Leads */}
+              <div className="space-y-1 w-48">
+                <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1">
+                  <UserCheck className="w-3 h-3" /> Lead
+                </label>
+                <Select
+                  value={filters.leadId}
+                  disabled={isArtistLocked}
+                  onValueChange={(val) => onUpdateFilters({ leadId: val })}
+                >
+                  <SelectTrigger className="h-9 text-xs bg-sidebar border-sidebar-border text-white" data-testid="ae-lead-filter">
+                    <SelectValue placeholder="All" />
+                  </SelectTrigger>
+                  <SelectContent className="bg-card border-sidebar-border text-white text-xs max-h-64">
+                    <SelectItem value="all">All</SelectItem>
+                    {(filterOptions?.leads || []).map((l) => (
+                      <SelectItem key={l.id} value={String(l.id)}>
+                        {l.fullName}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
 
-      {/* Department Summary Table */}
-      <Card className="bg-card/85 border-sidebar-border">
-        <CardHeader
-          className="py-3 cursor-pointer flex flex-row items-center justify-between"
-          onClick={() => setShowDeptSummary((s) => !s)}
-        >
-          <div className="flex items-center gap-2">
-            <Users className="w-4 h-4 text-crimson" />
-            <CardTitle className="text-sm text-white">Department-Level Summary ({data.departmentSummaries?.length || 0})</CardTitle>
+              {/* Date Filter: All Dates / Specific Date / Custom Range */}
+              <div className="space-y-1">
+                <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1">
+                  <Calendar className="w-3 h-3" /> Date Filter
+                </label>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Select value={dateMode} onValueChange={(v) => handleDateModeChange(v as 'all' | 'single' | 'range')}>
+                    <SelectTrigger className="h-9 w-36 text-xs bg-sidebar border-sidebar-border text-white" data-testid="ae-date-mode">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent className="bg-card border-sidebar-border text-white text-xs">
+                      <SelectItem value="all">All Dates</SelectItem>
+                      <SelectItem value="single">Specific Date</SelectItem>
+                      <SelectItem value="range">Custom Range</SelectItem>
+                    </SelectContent>
+                  </Select>
+
+                  {dateMode === 'single' && (
+                    <Input
+                      type="date"
+                      aria-label="Specific Date"
+                      data-testid="ae-single-date"
+                      value={filters.startDate}
+                      onChange={(e) => {
+                        const d = e.target.value;
+                        if (d) onUpdateFilters({ dateRange: 'custom', startDate: d, endDate: d, month: 'all', year: 'all' });
+                      }}
+                      className="h-9 w-38 text-xs bg-sidebar border-sidebar-border text-white"
+                    />
+                  )}
+
+                  {dateMode === 'range' && (
+                    <div className="flex items-center gap-1.5">
+                      <Input
+                        type="date"
+                        aria-label="From Date"
+                        data-testid="ae-start-date"
+                        value={filters.startDate}
+                        onChange={(e) => {
+                          const s = e.target.value;
+                          const end = filters.endDate && filters.endDate >= s ? filters.endDate : s;
+                          if (s) onUpdateFilters({ dateRange: 'custom', startDate: s, endDate: end, month: 'all', year: 'all' });
+                        }}
+                        className="h-9 w-36 text-xs bg-sidebar border-sidebar-border text-white"
+                      />
+                      <span className="text-xs text-muted-foreground">to</span>
+                      <Input
+                        type="date"
+                        aria-label="To Date"
+                        data-testid="ae-end-date"
+                        value={filters.endDate}
+                        onChange={(e) => {
+                          const end = e.target.value;
+                          const s = filters.startDate && filters.startDate <= end ? filters.startDate : end;
+                          if (end) onUpdateFilters({ dateRange: 'custom', startDate: s, endDate: end, month: 'all', year: 'all' });
+                        }}
+                        className="h-9 w-36 text-xs bg-sidebar border-sidebar-border text-white"
+                      />
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Search Artist by Name */}
+              <div className="space-y-1 flex-1 min-w-[180px] max-w-xs">
+                <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                  Search Artist
+                </label>
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-muted-foreground absolute left-2.5 top-2.5" />
+                  <Input
+                    value={filters.search}
+                    onChange={(e) => onUpdateFilters({ search: e.target.value })}
+                    placeholder="Search artist by name..."
+                    data-testid="ae-artist-search"
+                    className="h-9 pl-8 text-xs bg-sidebar border-sidebar-border text-white"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {hasActiveFilters && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={onClearFilters}
+                  disabled={loading}
+                  className="h-9 text-xs border-sidebar-border bg-sidebar hover:bg-sidebar-accent gap-1.5"
+                  data-testid="ae-clear-filters"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Clear
+                </Button>
+              )}
+
+              <Button
+                type="button"
+                size="sm"
+                onClick={handleExportExcel}
+                disabled={loading || exporting || sortedItems.length === 0}
+                className="h-9 text-xs bg-emerald-700 hover:bg-emerald-600 text-white font-semibold gap-1.5"
+                data-testid="ae-export-excel"
+              >
+                {exporting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileSpreadsheet className="w-3.5 h-3.5" />}
+                Export to Excel
+              </Button>
+            </div>
           </div>
-          {showDeptSummary ? <ChevronDown className="w-4 h-4 text-muted-foreground" /> : <ChevronRight className="w-4 h-4 text-muted-foreground" />}
-        </CardHeader>
+        </CardContent>
+      </Card>
 
-        {showDeptSummary && (
-          <CardContent className="pt-0">
-            <div className="overflow-x-auto rounded-md border border-sidebar-border/60">
-              <table className="w-full text-xs">
-                <thead className="bg-sidebar/90 border-b border-sidebar-border text-[11px] uppercase text-muted-foreground">
+      {/* Report Body */}
+      {loading ? (
+        <LoadingReportState label="Loading Artist Efficiency report..." />
+      ) : error ? (
+        <ReportErrorAlert message={error} onRetry={onRetry} />
+      ) : !data || sortedItems.length === 0 ? (
+        <EmptyReportState description="Adjust Department, Lead, Date Range, or Artist search filters." />
+      ) : (
+        <Card className="bg-card/90 border-sidebar-border shadow-xl">
+          <CardContent className="p-4 space-y-3">
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground bg-sidebar/60 border border-sidebar-border/70 rounded px-3 py-1.5"
+              data-testid="ae-reporting-window"
+            >
+              <span>
+                <strong className="text-zinc-200">Reporting Window:</strong>{' '}
+                {data.window.availStart} to {data.window.availEnd}{' '}
+                {data.window.isExplicitRange ? '(Selected Range)' : '(All Dates — studio data span)'} ·{' '}
+                <strong className="text-zinc-200">
+                  {data.window.studioWorkingDays ?? g?.workingDays ?? '—'} Mon–Sat Working Days
+                </strong>{' '}
+                (Sundays excluded)
+              </span>
+              <span className="font-mono text-[10px] text-zinc-400">
+                Sum of Daily = Working Days − Approved Leaves
+              </span>
+            </div>
+            <div className="max-h-[64vh] overflow-auto rounded-md border border-sidebar-border/70">
+              <table className="w-full text-xs border-collapse" data-testid="artist-efficiency-table">
+                <thead className="sticky top-0 z-20 bg-[#1b1e25] border-b border-sidebar-border shadow-[0_1px_0_0_#262932]">
                   <tr>
-                    <th className="px-3 py-2 text-left">Department</th>
-                    <th className="px-3 py-2 text-right">Artists</th>
-                    <th className="px-3 py-2 text-right">Work Days</th>
-                    <th className="px-3 py-2 text-right">Leaves</th>
-                    <th className="px-3 py-2 text-right">Avail Bid</th>
-                    <th className="px-3 py-2 text-right">Assigned Bid</th>
-                    <th className="px-3 py-2 text-right">Utilized Bid</th>
-                    <th className="px-3 py-2 text-right">Remaining Bid</th>
-                    <th className="px-3 py-2 text-right">Cap Util %</th>
-                    <th className="px-3 py-2 text-right">Efficiency %</th>
-                    <th className="px-3 py-2 text-right">Over-Util / Unused</th>
+                    <SortableTh
+                      label="Artist Name"
+                      sortKey="artistName"
+                      activeSortKey={sortKey}
+                      sortDir={sortDir}
+                      onSort={handleSort}
+                    />
+                    <SortableTh
+                      label="Sum of Daily"
+                      sortKey="sumOfDaily"
+                      activeSortKey={sortKey}
+                      sortDir={sortDir}
+                      onSort={handleSort}
+                      align="right"
+                    />
+                    <SortableTh
+                      label="Sum of Assigned Bid"
+                      sortKey="assignedBid"
+                      activeSortKey={sortKey}
+                      sortDir={sortDir}
+                      onSort={handleSort}
+                      align="right"
+                    />
+                    <SortableTh
+                      label="Sum of Utilized Bid"
+                      sortKey="utilizedBid"
+                      activeSortKey={sortKey}
+                      sortDir={sortDir}
+                      onSort={handleSort}
+                      align="right"
+                    />
+                    <SortableTh
+                      label="Sum of Remain Bid"
+                      sortKey="remainingBid"
+                      activeSortKey={sortKey}
+                      sortDir={sortDir}
+                      onSort={handleSort}
+                      align="right"
+                    />
+                    <SortableTh
+                      label="Leaves"
+                      sortKey="approvedLeaveDays"
+                      activeSortKey={sortKey}
+                      sortDir={sortDir}
+                      onSort={handleSort}
+                      align="right"
+                      className="text-red-400 hover:text-red-300"
+                    />
+                    <SortableTh
+                      label="Efficiency"
+                      sortKey="efficiencyPct"
+                      activeSortKey={sortKey}
+                      sortDir={sortDir}
+                      onSort={handleSort}
+                      align="right"
+                      className="text-red-400 hover:text-red-300"
+                    />
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-sidebar-border/40">
-                  {(data.departmentSummaries || []).map((ds) => (
-                    <tr key={ds.departmentName} className="hover:bg-sidebar/30">
-                      <td className="px-3 py-2 font-semibold text-white">{ds.departmentName}</td>
-                      <td className="px-3 py-2 text-right font-mono">{fmtInt(ds.artistCount)}</td>
-                      <td className="px-3 py-2 text-right font-mono">{fmtInt(ds.workingDays)}</td>
-                      <td className="px-3 py-2 text-right font-mono text-amber-300">{fmtInt(ds.approvedLeaveDays)}</td>
-                      <td className="px-3 py-2 text-right font-mono">{fmtNum(ds.totalDailyAvailabilityBid)}</td>
-                      <td className="px-3 py-2 text-right font-mono text-blue-300">{fmtNum(ds.assignedBid)}</td>
-                      <td className="px-3 py-2 text-right font-mono text-crimson">{fmtNum(ds.utilizedBid)}</td>
-                      <td className="px-3 py-2 text-right">
-                        <RemainingBidCell value={ds.remainingBid} />
+                  {sortedItems.map((row) => {
+                    const remain = Number(row.remainingBid ?? 0);
+                    return (
+                      <tr key={row.artistId} className="hover:bg-sidebar/35 transition-colors">
+                        <td className="px-3 py-2 font-medium text-white whitespace-nowrap">
+                          {row.artistName}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums text-zinc-200">
+                          {fmtDaily(row.sumOfDaily ?? row.totalDailyAvailabilityBid)}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums text-zinc-200">
+                          {fmtNum(row.assignedBid)}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums text-zinc-100">
+                          {fmtNum(row.utilizedBid)}
+                        </td>
+                        <td
+                          className={`px-3 py-2 text-right font-mono tabular-nums font-semibold ${
+                            remain < 0 ? 'text-red-400' : 'text-zinc-200'
+                          }`}
+                        >
+                          {fmtNum(remain)}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums text-zinc-200">
+                          {fmtLeaves(row.approvedLeaveDays)}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums font-semibold text-zinc-100">
+                          {fmtEff(row.efficiencyPct)}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+                {g && (
+                  <tfoot className="bg-sidebar border-t-2 border-crimson/60 font-bold text-white">
+                    <tr>
+                      <td className="px-3 py-2.5 whitespace-nowrap">Grand Total</td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums">
+                        {fmtDaily(g.sumOfDaily ?? g.totalDailyAvailabilityBid)}
                       </td>
-                      <td className="px-3 py-2 text-right font-mono text-sky-300">{fmtPct(ds.capacityUtilizationPct)}</td>
-                      <td className="px-3 py-2 text-right font-mono text-emerald-300">{fmtPct(ds.efficiencyPct)}</td>
-                      <td className="px-3 py-2 text-right font-mono text-muted-foreground">
-                        {ds.overUtilizedArtistsCount} / {ds.unusedCapacityArtistsCount}
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums">
+                        {fmtNum(g.assignedBid)}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums">
+                        {fmtNum(g.utilizedBid)}
+                      </td>
+                      <td
+                        className={`px-3 py-2.5 text-right font-mono tabular-nums ${
+                          Number(g.remainingBid ?? 0) < 0 ? 'text-red-400' : 'text-white'
+                        }`}
+                      >
+                        {fmtNum(g.remainingBid)}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums">
+                        {fmtLeaves(g.approvedLeaveDays)}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums">
+                        {fmtEff(g.efficiencyPct)}
                       </td>
                     </tr>
-                  ))}
-                </tbody>
+                  </tfoot>
+                )}
               </table>
             </div>
           </CardContent>
-        )}
-      </Card>
-
-      {/* Main Artist Efficiency Table */}
-      <Card className="bg-card/85 border-sidebar-border shadow-xl">
-        <CardHeader className="pb-3 flex flex-row items-center justify-between">
-          <div className="flex items-center gap-2">
-            <TrendingUp className="w-4 h-4 text-crimson" />
-            <CardTitle className="text-base text-white">Individual Artist Efficiency &amp; Capacity</CardTitle>
-          </div>
-          <span className="text-xs text-muted-foreground">Click any artist row to inspect Month-over-Month comparison &amp; Break/Idle</span>
-        </CardHeader>
-        <CardContent>
-          <div className="overflow-x-auto rounded-md border border-sidebar-border/60">
-            <table className="w-full text-xs">
-              <thead className="bg-sidebar/90 border-b border-sidebar-border">
-                <tr>
-                  <th className="w-8 px-2" />
-                  <SortableTh label="Artist" sortKey="artistName" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <SortableTh label="Department" sortKey="departmentName" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <SortableTh label="Lead" sortKey="leadName" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <SortableTh label="Work Days" sortKey="workingDays" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
-                  <SortableTh label="Leaves" sortKey="approvedLeaveDays" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
-                  <SortableTh label="Daily Avail" sortKey="totalDailyAvailabilityBid" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
-                  <SortableTh label="Assigned Bid" sortKey="assignedBid" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
-                  <SortableTh label="Utilized Bid" sortKey="utilizedBid" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
-                  <SortableTh label="Remaining Bid" sortKey="remainingBid" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
-                  <SortableTh label="Efficiency %" sortKey="efficiencyPct" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
-                  <SortableTh label="Capacity %" sortKey="capacityUtilizationPct" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
-                  <th className="px-3 py-2 text-center text-[11px] font-bold uppercase text-muted-foreground">Flags</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-sidebar-border/40">
-                {sortedItems.map((row) => {
-                  const isOpen = !!expandedArtists[row.artistId];
-                  return (
-                    <React.Fragment key={row.artistId}>
-                      <tr className="hover:bg-sidebar/35 cursor-pointer" onClick={() => toggleExpand(row.artistId)}>
-                        <td className="px-2 py-2 text-muted-foreground">
-                          {isOpen ? <ChevronDown className="w-4 h-4 text-crimson" /> : <ChevronRight className="w-4 h-4" />}
-                        </td>
-                        <td className="px-3 py-2.5">
-                          <div className="font-semibold text-white">{row.artistName}</div>
-                          <div className="text-[10px] text-muted-foreground font-mono">
-                            {row.employeeCode} · {row.roleName}
-                          </div>
-                        </td>
-                        <td className="px-3 py-2.5 text-zinc-200">{row.departmentName}</td>
-                        <td className="px-3 py-2.5 text-zinc-300">{row.leadName || '—'}</td>
-                        <td className="px-3 py-2.5 text-right font-mono">{fmtInt(row.workingDays)}</td>
-                        <td className="px-3 py-2.5 text-right font-mono text-amber-300">{fmtInt(row.approvedLeaveDays)}</td>
-                        <td className="px-3 py-2.5 text-right font-mono text-white">{fmtNum(row.totalDailyAvailabilityBid)}</td>
-                        <td className="px-3 py-2.5 text-right font-mono text-blue-300">{fmtNum(row.assignedBid)}</td>
-                        <td className="px-3 py-2.5 text-right font-mono text-crimson">{fmtNum(row.utilizedBid)}</td>
-                        <td className="px-3 py-2.5 text-right">
-                          <RemainingBidCell value={row.remainingBid} />
-                        </td>
-                        <td className="px-3 py-2.5 text-right font-mono font-bold text-emerald-300">
-                          {fmtPct(row.efficiencyPct)}
-                        </td>
-                        <td className="px-3 py-2.5 text-right font-mono font-semibold text-sky-300">
-                          {fmtPct(row.capacityUtilizationPct)}
-                        </td>
-                        <td className="px-3 py-2.5 text-center space-x-1 whitespace-nowrap">
-                          {row.isOverUtilized && (
-                            <Badge variant="outline" className="bg-red-950/60 border-red-700/60 text-red-300 text-[10px]">
-                              OVER-UTIL
-                            </Badge>
-                          )}
-                          {row.hasUnusedCapacity && (
-                            <Badge variant="outline" className="bg-sky-950/40 border-sky-700/50 text-sky-300 text-[10px]">
-                              UNUSED CAP
-                            </Badge>
-                          )}
-                          {!row.isOverUtilized && !row.hasUnusedCapacity && (
-                            <Badge variant="outline" className="border-sidebar-border text-zinc-400 text-[10px]">
-                              BALANCED
-                            </Badge>
-                          )}
-                        </td>
-                      </tr>
-
-                      {isOpen && (
-                        <tr className="bg-sidebar/45">
-                          <td colSpan={13} className="px-6 py-3">
-                            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
-                              <div className="space-y-1">
-                                <p className="text-[10px] font-bold uppercase text-muted-foreground">Completed Output Breakdown</p>
-                                <p>Assigned Tasks: <strong>{row.assignedTasksCount}</strong> · Completed Tasks: <strong>{row.completedTasksCount}</strong></p>
-                                <p>Earned Target Bid: <strong className="text-emerald-300">{fmtNum(row.earnedTargetBid)}</strong> · Comp. Work Utilized Bid: <strong>{fmtNum(row.completedWorkUtilizedBid)}</strong></p>
-                              </div>
-                              <div className="space-y-1">
-                                <p className="text-[10px] font-bold uppercase text-muted-foreground">Non-Productive &amp; Capacity</p>
-                                <p>Unused Capacity Bid: <strong>{fmtNum(row.unusedCapacityBid)}</strong></p>
-                                <p>Break Hours: <strong>{fmtNum(row.breakHours)}h</strong> · Idle Hours: <strong>{fmtNum(row.idleHours)}h</strong> (Excluded)</p>
-                              </div>
-                              <div className="space-y-1">
-                                <p className="text-[10px] font-bold uppercase text-muted-foreground">
-                                  Previous Month Comparison ({row.previousMonth ? `${row.previousMonth.year}-${String(row.previousMonth.month).padStart(2, '0')}` : 'N/A'})
-                                </p>
-                                {row.previousMonth ? (
-                                  <>
-                                    <p>Prev Utilized Bid: <strong>{fmtNum(row.previousMonth.utilizedBid)}</strong></p>
-                                    <p>
-                                      Prev Efficiency: <strong>{fmtPct(row.previousMonth.efficiencyPct)}</strong> · Prev Cap Util:{' '}
-                                      <strong>{fmtPct(row.previousMonth.capacityUtilizationPct)}</strong>
-                                    </p>
-                                  </>
-                                ) : (
-                                  <p className="text-muted-foreground">No prior month comparison window available.</p>
-                                )}
-                              </div>
-                            </div>
-                          </td>
-                        </tr>
-                      )}
-                    </React.Fragment>
-                  );
-                })}
-              </tbody>
-              <tfoot className="bg-sidebar border-t-2 border-crimson/60 font-bold text-white">
-                <tr>
-                  <td />
-                  <td className="px-3 py-3 uppercase">GRAND TOTAL ({g.artistCount} Artists)</td>
-                  <td className="px-3 py-3" />
-                  <td className="px-3 py-3" />
-                  <td className="px-3 py-3 text-right font-mono">{fmtInt(g.workingDays)}</td>
-                  <td className="px-3 py-3 text-right font-mono text-amber-300">{fmtInt(g.approvedLeaveDays)}</td>
-                  <td className="px-3 py-3 text-right font-mono">{fmtNum(g.totalDailyAvailabilityBid)}</td>
-                  <td className="px-3 py-3 text-right font-mono text-blue-300">{fmtNum(g.assignedBid)}</td>
-                  <td className="px-3 py-3 text-right font-mono text-crimson">{fmtNum(g.utilizedBid)}</td>
-                  <td className="px-3 py-3 text-right">
-                    <RemainingBidCell value={g.remainingBid} />
-                  </td>
-                  <td className="px-3 py-3 text-right font-mono text-emerald-300">{fmtPct(g.efficiencyPct)}</td>
-                  <td className="px-3 py-3 text-right font-mono text-sky-300">{fmtPct(g.capacityUtilizationPct)}</td>
-                  <td />
-                </tr>
-              </tfoot>
-            </table>
-          </div>
-
-          <ServerPaginationBar
-            pagination={data.pagination}
-            onPageChange={onPageChange}
-            onPageSizeChange={onPageSizeChange}
-            itemLabel="artists"
-          />
-        </CardContent>
-      </Card>
+        </Card>
+      )}
     </div>
   );
 }

@@ -1,7 +1,8 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { DashboardLayout } from '@/components/layout/DashboardLayout';
+import { usePersistentPageState, useScrollRestoration } from '@/hooks/usePersistentPageState';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
 import { Progress } from '@/components/ui/progress';
 import { Button } from '@/components/ui/button';
@@ -10,69 +11,113 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { 
   Layers, 
   RefreshCw, 
-  CheckCircle2, 
   Clock, 
-  AlertTriangle, 
   Filter, 
-  TrendingUp,
-  Briefcase
+  Briefcase,
+  AlertCircle
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { useAuth } from '@/context/AuthContext';
 import { taskService, DepartmentProgressItem } from '@/services/taskService';
-import { dashboardService } from '@/services/dashboardService';
 
 export default function DepartmentProgressPage() {
+  const { user: authUser, loading: authLoading } = useAuth();
+  const authUserId = (authUser as any)?.userId || (authUser as any)?.id || null;
+
   const [items, setItems] = useState<DepartmentProgressItem[]>([]);
   const [projects, setProjects] = useState<{ id: string; projectCode: string; projectName: string }[]>([]);
+  const [scope, setScope] = useState<string | undefined>(undefined);
+  const [authorizedDept, setAuthorizedDept] = useState<string | undefined>(undefined);
   const [loading, setLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const [selectedProjectId, setSelectedProjectId] = useState<string>('all');
-  const [dateRange, setDateRange] = useState<string>('all');
+  const {
+    state: filterState,
+    updateFields: updateFilterState,
+    resetState: resetFilterState,
+    hydrated,
+  } = usePersistentPageState({
+    pageKey: '/department-progress',
+    urlKeys: ['selectedProjectId', 'dateRange'],
+    defaults: {
+      selectedProjectId: 'all',
+      dateRange: 'all',
+    },
+  });
+
+  const { selectedProjectId, dateRange } = filterState;
+  const setSelectedProjectId = (val: string) => updateFilterState({ selectedProjectId: val });
+  const setDateRange = (val: string) => updateFilterState({ dateRange: val });
+  const reqSeqRef = useRef(0);
+  const matrixTableRef = useRef<HTMLDivElement | null>(null);
 
   const loadProgressData = useCallback(async () => {
+    if (!hydrated || authLoading || !authUserId) return;
+    const seq = ++reqSeqRef.current;
     setLoading(true);
+    setErrorMsg(null);
     try {
-      const [deptProgress, dashData] = await Promise.all([
-        taskService.getDepartmentProgressReport({
-          projectId: selectedProjectId !== 'all' ? selectedProjectId : undefined,
-          dateRange: dateRange !== 'all' ? dateRange : undefined
-        }),
-        dashboardService.getExecutiveDashboard()
-      ]);
-      setItems(deptProgress);
-      if (dashData?.projectsList) {
-        setProjects(dashData.projectsList);
-      }
-    } catch (err) {
+      const res = await taskService.getDepartmentProgressWithMeta({
+        projectId: selectedProjectId !== 'all' ? selectedProjectId : undefined,
+        dateRange: dateRange !== 'all' ? dateRange : undefined
+      });
+      if (seq !== reqSeqRef.current) return;
+      setItems(res.items || []);
+      setProjects(res.projectsList || []);
+      setScope(res.scope);
+      setAuthorizedDept(res.authorizedDepartment);
+    } catch (err: any) {
+      if (seq !== reqSeqRef.current) return;
       console.error('[DepartmentProgressPage] Load error:', err);
+      setItems([]);
+      setScope(undefined);
+      setAuthorizedDept(undefined);
+      setErrorMsg(err?.response?.data?.message || err?.message || 'Failed to load department progress data.');
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [selectedProjectId, dateRange]);
+  }, [hydrated, authLoading, authUserId, selectedProjectId, dateRange]);
 
   useEffect(() => {
-    loadProgressData();
-  }, [loadProgressData]);
+    setItems([]);
+    setScope(undefined);
+    setAuthorizedDept(undefined);
+    if (hydrated && !authLoading && authUserId) {
+      loadProgressData();
+    }
+  }, [hydrated, authLoading, authUserId, loadProgressData]);
+
+  useScrollRestoration({
+    pageKey: '/department-progress',
+    isReady: hydrated && !loading && items.length >= 0,
+    tableRef: matrixTableRef,
+  });
 
   const formattedBid = (val?: number) => {
     if (val === undefined || val === null) return '0.00 Bid';
     return `${val.toFixed(2)} Bid`;
   };
 
-  const totalEstimatedBid = items.reduce((acc, i) => acc + (i.estimatedBid || 0), 0);
-  const totalTargetBid = items.reduce((acc, i) => acc + (i.targetBid || 0), 0);
-  const totalActualBid = items.reduce((acc, i) => acc + (i.actualBid || 0), 0);
-  const totalRemainingBid = items.reduce((acc, i) => acc + (i.remainingBid || 0), 0);
-
   return (
     <DashboardLayout>
-      <div className="p-8 space-y-8 pb-24">
+      <div className="p-8 space-y-6 pb-24">
         {/* Top Header */}
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
           <div>
             <div className="flex items-center gap-2 mb-2">
               <Layers className="text-crimson w-5 h-5" />
               <span className="text-xs font-bold text-muted-foreground uppercase tracking-widest">PRODUCTION OPERATIONS</span>
+              {(scope === 'department' && authorizedDept) ? (
+                <Badge variant="outline" className="border-crimson/40 text-crimson text-[10px] uppercase">
+                  {authorizedDept} Department
+                </Badge>
+              ) : items.length === 1 ? (
+                <Badge variant="outline" className="border-crimson/40 text-crimson text-[10px] uppercase">
+                  {items[0].department} Department
+                </Badge>
+              ) : null}
             </div>
             <h1 className="text-4xl font-headline text-white mb-2">Department Production Progress</h1>
             <p className="text-muted-foreground">Departmental throughput, task status distribution, and Bid volume tracking.</p>
@@ -84,6 +129,13 @@ export default function DepartmentProgressPage() {
             </Button>
           </div>
         </div>
+
+        {errorMsg && (
+          <div className="p-4 rounded-xl border border-red-700/50 bg-red-950/30 text-red-200 flex items-center gap-3 text-xs">
+            <AlertCircle className="w-4 h-4 text-crimson shrink-0" />
+            <span>{errorMsg}</span>
+          </div>
+        )}
 
         {/* Filter Control Bar */}
         <div className="flex flex-wrap items-center justify-between gap-4 bg-card p-4 rounded-xl border border-sidebar-border shadow-md">
@@ -117,6 +169,17 @@ export default function DepartmentProgressPage() {
                 <option value="this_month">This Month</option>
               </select>
             </div>
+            {(selectedProjectId !== 'all' || dateRange !== 'all') && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => resetFilterState()}
+                className="h-8 text-xs border-sidebar-border"
+              >
+                Clear Filters
+              </Button>
+            )}
           </div>
 
           <div className="text-xs font-mono text-muted-foreground">
@@ -124,35 +187,13 @@ export default function DepartmentProgressPage() {
           </div>
         </div>
 
-        {/* Studio Bid Overview Summary Cards */}
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
-          <Card className="bg-card border-none p-6 shadow-xl">
-            <p className="text-xs font-bold text-muted-foreground uppercase">Total Original Bid</p>
-            <h3 className="text-3xl font-headline text-white mt-1">{formattedBid(totalEstimatedBid)}</h3>
-            <p className="text-[10px] text-muted-foreground mt-2 uppercase font-semibold">Planned Production Volume</p>
-          </Card>
-
-          <Card className="bg-card border-none p-6 shadow-xl">
-            <p className="text-xs font-bold text-muted-foreground uppercase">Total Assigned Bid</p>
-            <h3 className="text-3xl font-headline text-yellow-400 mt-1">{formattedBid(totalTargetBid)}</h3>
-            <p className="text-[10px] text-muted-foreground mt-2 uppercase font-semibold">Allocated Artist Targets</p>
-          </Card>
-
-          <Card className="bg-card border-none p-6 shadow-xl">
-            <p className="text-xs font-bold text-muted-foreground uppercase">Utilized Bid</p>
-            <h3 className="text-3xl font-headline text-emerald-400 mt-1">{formattedBid(totalActualBid)}</h3>
-            <p className="text-[10px] text-muted-foreground mt-2 uppercase font-semibold">Logged Execution Time</p>
-          </Card>
-
-          <Card className="bg-card border-none p-6 shadow-xl">
-            <p className="text-xs font-bold text-muted-foreground uppercase">Remaining Bid</p>
-            <h3 className="text-3xl font-headline text-crimson mt-1">{formattedBid(totalRemainingBid)}</h3>
-            <p className="text-[10px] text-muted-foreground mt-2 uppercase font-semibold">Outstanding Target Balance</p>
-          </Card>
-        </div>
-
         {/* Department Stage Cards Grid */}
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
+        <div className={cn(
+          "grid gap-6",
+          items.length === 1
+            ? "grid-cols-1 md:grid-cols-2 lg:grid-cols-2 max-w-2xl"
+            : "grid-cols-1 md:grid-cols-2 lg:grid-cols-4"
+        )}>
           {items.map((dept) => (
             <Card key={dept.stageId || dept.department} className="bg-card border-none shadow-xl p-6 space-y-4">
               <div className="flex justify-between items-start">
@@ -213,28 +254,31 @@ export default function DepartmentProgressPage() {
               <Briefcase className="w-5 h-5 text-crimson" /> Department Operations Matrix
             </CardTitle>
           </CardHeader>
-          <div className="overflow-x-auto">
-            <Table>
-              <TableHeader className="bg-sidebar-accent/50 text-[11px] uppercase font-bold text-muted-foreground">
-                <TableRow className="border-sidebar-border h-12">
-                  <TableHead className="pl-6">Department Stage</TableHead>
-                  <TableHead className="text-center">Total Tasks</TableHead>
-                  <TableHead className="text-center">Unassigned</TableHead>
-                  <TableHead className="text-center">Assigned</TableHead>
-                  <TableHead className="text-center">In Progress</TableHead>
-                  <TableHead className="text-center">Review</TableHead>
-                  <TableHead className="text-center">Rework</TableHead>
-                  <TableHead className="text-center">Completed</TableHead>
-                  <TableHead className="text-right">Original Bid</TableHead>
-                  <TableHead className="text-right">Assigned Bid</TableHead>
-                  <TableHead className="text-right">Utilized Bid</TableHead>
-                  <TableHead className="pr-6 text-right">Remaining Bid</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {items.map((r) => (
-                  <TableRow key={r.stageId || r.department} className="border-sidebar-border h-16 hover:bg-sidebar-accent/20 transition-colors text-xs font-mono">
-                    <TableCell className="pl-6 font-bold text-white font-sans text-sm">{r.department}</TableCell>
+          <Table
+            containerRef={matrixTableRef}
+            dataTableScrollId="department-progress-matrix"
+            containerClassName="max-h-[60vh]"
+          >
+            <TableHeader sticky className="bg-[#1b1e25] text-[11px] uppercase font-bold text-muted-foreground">
+              <TableRow className="border-sidebar-border h-12 hover:bg-transparent">
+                <TableHead className="pl-6 sticky left-0 z-30 bg-[#1b1e25] border-r border-[#262932] shadow-[4px_0_8px_rgba(0,0,0,0.35)] whitespace-nowrap">Department Stage</TableHead>
+                <TableHead className="text-center whitespace-nowrap">Total Tasks</TableHead>
+                <TableHead className="text-center whitespace-nowrap">Unassigned</TableHead>
+                <TableHead className="text-center whitespace-nowrap">Assigned</TableHead>
+                <TableHead className="text-center whitespace-nowrap">In Progress</TableHead>
+                <TableHead className="text-center whitespace-nowrap">Review</TableHead>
+                <TableHead className="text-center whitespace-nowrap">Rework</TableHead>
+                <TableHead className="text-center whitespace-nowrap">Completed</TableHead>
+                <TableHead className="text-right whitespace-nowrap">Original Bid</TableHead>
+                <TableHead className="text-right whitespace-nowrap">Assigned Bid</TableHead>
+                <TableHead className="text-right whitespace-nowrap">Utilized Bid</TableHead>
+                <TableHead className="pr-6 text-right whitespace-nowrap">Remaining Bid</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {items.map((r) => (
+                <TableRow key={r.stageId || r.department} className="group border-sidebar-border h-16 bg-[#12141a] hover:bg-[#1a1d25] transition-colors text-xs font-mono">
+                  <TableCell className="pl-6 font-bold text-white font-sans text-sm sticky left-0 z-10 bg-[#12141a] group-hover:bg-[#1a1d25] border-r border-[#262932] shadow-[4px_0_8px_rgba(0,0,0,0.35)] whitespace-nowrap">{r.department}</TableCell>
                     <TableCell className="text-center font-bold text-white">{r.totalTasks}</TableCell>
                     <TableCell className="text-center text-amber-400">{r.unassigned}</TableCell>
                     <TableCell className="text-center text-blue-400">{r.assigned}</TableCell>
@@ -247,10 +291,9 @@ export default function DepartmentProgressPage() {
                     <TableCell className="text-right text-emerald-400 font-bold">{formattedBid(r.actualBid)}</TableCell>
                     <TableCell className="pr-6 text-right text-crimson font-bold">{formattedBid(r.remainingBid)}</TableCell>
                   </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
+              ))}
+            </TableBody>
+          </Table>
         </Card>
       </div>
     </DashboardLayout>

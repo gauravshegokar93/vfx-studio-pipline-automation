@@ -12,8 +12,6 @@ import {
   RotateCcw,
   Search,
   SlidersHorizontal,
-  UserCheck,
-  Users,
   X,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
@@ -21,11 +19,9 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Switch } from '@/components/ui/switch';
 import { getDefaultFilters } from '@/services/resourceReportService';
 import type {
   AvailabilityMode,
-  DatePeriodType,
   DateRangePreset,
   ReportScopeLevel,
   ResourceReportFilterOptions,
@@ -75,7 +71,7 @@ export function ResourceReportFiltersBar({
   onClear,
   onQuickRemoveChip,
 }: Props) {
-  const [showMore, setShowMore] = useState(true);
+  const [filtersOpen, setFiltersOpen] = useState(false);
 
   const years = useMemo(() => {
     const cur = new Date().getFullYear();
@@ -130,13 +126,6 @@ export function ResourceReportFiltersBar({
         patch: { availabilityMode: 'mtd' },
       });
     }
-    if (appliedFilters.includeLeads) {
-      chips.push({
-        key: 'includeLeads',
-        label: 'Population: Artists + Leads',
-        patch: { includeLeads: false },
-      });
-    }
     if (appliedFilters.departmentId !== 'all') {
       const d = options?.departments.find((x) => String(x.id) === appliedFilters.departmentId);
       chips.push({
@@ -159,22 +148,6 @@ export function ResourceReportFiltersBar({
         key: 'seq',
         label: `Sequence: ${sq?.sequenceCode || appliedFilters.sequenceId}`,
         patch: { sequenceId: 'all' },
-      });
-    }
-    if (appliedFilters.artistId !== 'all') {
-      const a = options?.artists.find((x) => String(x.id) === appliedFilters.artistId);
-      chips.push({
-        key: 'artist',
-        label: `Artist: ${a?.fullName || appliedFilters.artistId}`,
-        patch: { artistId: 'all' },
-      });
-    }
-    if (appliedFilters.leadId !== 'all') {
-      const l = options?.leads.find((x) => String(x.id) === appliedFilters.leadId);
-      chips.push({
-        key: 'lead',
-        label: `Lead: ${l?.fullName || appliedFilters.leadId}`,
-        patch: { leadId: 'all' },
       });
     }
     if (appliedFilters.importBatchId !== 'all') {
@@ -228,61 +201,109 @@ export function ResourceReportFiltersBar({
     Boolean(draftFilters.startDate && draftFilters.endDate && draftFilters.startDate > draftFilters.endDate);
 
   return (
-    <Card className="bg-card/85 backdrop-blur border-sidebar-border shadow-xl">
-      <CardContent className="p-4 space-y-3">
-        {/* Top Control Strip */}
+    <Card className="bg-card/85 backdrop-blur border-sidebar-border shadow-lg">
+      <CardContent className="p-3.5 space-y-3.5">
+        {/* Compact Filter Bar Header (Collapsed by default) */}
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <Filter className="w-4 h-4 text-crimson" />
-            <span className="text-xs font-bold uppercase tracking-wider text-white">Report Filters</span>
-            {hasDirtyChanges && (
-              <Badge variant="outline" className="border-amber-600/60 bg-amber-950/40 text-amber-300 text-[10px]">
-                Pending Changes — Click Apply
-              </Badge>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={() => setShowMore((v) => !v)}
-              className="h-8 text-xs text-muted-foreground hover:text-white gap-1"
-            >
-              <SlidersHorizontal className="w-3.5 h-3.5" />
-              {showMore ? 'Compact Filters' : 'All Filters'}
-              {showMore ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-            </Button>
-
+          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
             <Button
               type="button"
               variant="outline"
               size="sm"
-              onClick={onClear}
-              disabled={loading}
-              className="h-8 text-xs border-sidebar-border bg-sidebar hover:bg-sidebar-accent gap-1.5"
-              data-testid="clear-filters-btn"
+              onClick={() => setFiltersOpen((v) => !v)}
+              aria-expanded={filtersOpen}
+              data-testid="toggle-filters-btn"
+              className={
+                filtersOpen || activeChips.length > 0
+                  ? 'h-9 px-3 text-xs font-semibold border-crimson/50 bg-crimson/10 text-white hover:bg-crimson/20 gap-2'
+                  : 'h-9 px-3 text-xs font-semibold border-sidebar-border bg-sidebar text-zinc-200 hover:bg-sidebar-accent hover:text-white gap-2'
+              }
             >
-              <RotateCcw className="w-3.5 h-3.5" />
-              Clear Filters
+              <SlidersHorizontal className="w-3.5 h-3.5 text-crimson" />
+              <span>Filters</span>
+              {activeChips.length > 0 && (
+                <Badge className="bg-crimson text-white text-[10px] font-bold px-1.5 py-0 h-4 min-w-[18px] justify-center">
+                  {activeChips.length}
+                </Badge>
+              )}
+              {filtersOpen ? (
+                <ChevronUp className="w-3.5 h-3.5 text-muted-foreground" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5 text-muted-foreground" />
+              )}
             </Button>
 
-            <Button
-              type="button"
-              size="sm"
-              onClick={onApply}
-              disabled={loading || customDateIncomplete || customDateInvalid}
-              className="h-8 text-xs bg-crimson hover:bg-crimson/90 text-white font-semibold px-4"
-              data-testid="apply-filters-btn"
-            >
-              Apply Filters
-            </Button>
+            {/* Compact Active Filters Summary */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {activeChips.length === 0 ? (
+                <span className="text-xs text-muted-foreground flex items-center gap-1.5">
+                  <Filter className="w-3 h-3 opacity-60" />
+                  All dates &amp; studio scope
+                </span>
+              ) : (
+                activeChips.map((chip) => (
+                  <Badge
+                    key={chip.key}
+                    variant="outline"
+                    className="bg-sidebar/90 border-sidebar-border text-zinc-200 text-[11px] gap-1 pr-1.5 py-0.5"
+                  >
+                    <span>{chip.label}</span>
+                    <button
+                      type="button"
+                      onClick={() => onQuickRemoveChip(chip.patch)}
+                      className="hover:text-crimson ml-0.5"
+                      aria-label={`Remove ${chip.label}`}
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </Badge>
+                ))
+              )}
+
+              {hasDirtyChanges && (
+                <Badge variant="outline" className="border-amber-600/60 bg-amber-950/40 text-amber-300 text-[10px]">
+                  Pending Changes
+                </Badge>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {!filtersOpen && hasDirtyChanges && (
+              <Button
+                type="button"
+                size="sm"
+                onClick={onApply}
+                disabled={loading || customDateIncomplete || customDateInvalid}
+                className="h-8 text-xs bg-crimson hover:bg-crimson/90 text-white font-semibold px-3"
+                data-testid="quick-apply-filters-btn"
+              >
+                Apply Filters
+              </Button>
+            )}
+
+            {activeChips.length > 0 && !filtersOpen && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={onClear}
+                disabled={loading}
+                className="h-8 text-xs text-muted-foreground hover:text-white gap-1 px-2"
+                data-testid="quick-clear-filters-btn"
+              >
+                <RotateCcw className="w-3 h-3" />
+                Clear ({activeChips.length})
+              </Button>
+            )}
           </div>
         </div>
 
-        {/* Row 1: Timeframe + Availability + Core Entities */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-6 gap-3">
+        {/* Collapsible Filter Panel */}
+        {filtersOpen && (
+          <div className="space-y-3.5 pt-3 border-t border-sidebar-border/50" data-testid="filters-panel">
+            {/* Row 1: Timeframe + Availability + Core Entities */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3 items-end">
           {/* Date Range */}
           <div className="space-y-1">
             <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1">
@@ -505,8 +526,7 @@ export function ResourceReportFiltersBar({
         )}
 
         {/* Row 2: Secondary Entity & Search Filters */}
-        {showMore && (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-3 pt-2 border-t border-sidebar-border/40">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-3 pt-3 border-t border-sidebar-border/40 items-end">
             {/* Sequence */}
             <div className="space-y-1">
               <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Sequence</label>
@@ -522,54 +542,6 @@ export function ResourceReportFiltersBar({
                   {filteredSequences.map((sq) => (
                     <SelectItem key={sq.id} value={String(sq.id)}>
                       {sq.sequenceCode}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-
-            {/* Artist */}
-            <div className="space-y-1">
-              <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1">
-                <Users className="w-3 h-3" /> Artist {isArtistLocked && '(Self)'}
-              </label>
-              <Select
-                value={draftFilters.artistId}
-                disabled={isArtistLocked}
-                onValueChange={(val) => onDraftChange((prev) => ({ ...prev, artistId: val }))}
-              >
-                <SelectTrigger className="h-9 text-xs bg-sidebar border-sidebar-border text-white">
-                  <SelectValue placeholder="All Artists" />
-                </SelectTrigger>
-                <SelectContent className="bg-card border-sidebar-border text-white text-xs max-h-64">
-                  {!isArtistLocked && <SelectItem value="all">All Artists</SelectItem>}
-                  {(options?.artists || []).map((a) => (
-                    <SelectItem key={a.id} value={String(a.id)}>
-                      {a.fullName} ({a.employeeCode})
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-
-            {/* Lead */}
-            <div className="space-y-1">
-              <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1">
-                <UserCheck className="w-3 h-3" /> Lead
-              </label>
-              <Select
-                value={draftFilters.leadId}
-                disabled={isArtistLocked}
-                onValueChange={(val) => onDraftChange((prev) => ({ ...prev, leadId: val }))}
-              >
-                <SelectTrigger className="h-9 text-xs bg-sidebar border-sidebar-border text-white">
-                  <SelectValue placeholder="All Leads" />
-                </SelectTrigger>
-                <SelectContent className="bg-card border-sidebar-border text-white text-xs max-h-64">
-                  <SelectItem value="all">All Leads</SelectItem>
-                  {(options?.leads || []).map((l) => (
-                    <SelectItem key={l.id} value={String(l.id)}>
-                      {l.fullName}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -648,77 +620,43 @@ export function ResourceReportFiltersBar({
                   value={draftFilters.search}
                   onChange={(e) => onDraftChange((p) => ({ ...p, search: e.target.value }))}
                   onKeyDown={(e) => e.key === 'Enter' && onApply()}
-                  placeholder="Project, artist, task..."
+                  placeholder="Project, shot, task..."
                   className="h-9 pl-8 text-xs bg-sidebar border-sidebar-border text-white"
                 />
               </div>
             </div>
-          </div>
-        )}
+        </div>
 
-        {/* Row 3: Population & Granularity Options + Active Filter Summary */}
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-sidebar-border/40">
-          <div className="flex flex-wrap items-center gap-4">
-            {!isArtistLocked && (
-              <label className="flex items-center gap-2 text-xs text-zinc-200 cursor-pointer select-none">
-                <Switch
-                  checked={draftFilters.includeLeads}
-                  onCheckedChange={(checked) =>
-                    onDraftChange((prev) => ({ ...prev, includeLeads: Boolean(checked) }))
-                  }
-                />
-                <span>Include Team Leads in Availability</span>
-              </label>
-            )}
+        {/* Panel Footer: Action Buttons */}
+        <div className="flex flex-wrap items-center justify-end gap-3 pt-3 border-t border-sidebar-border/40">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={onClear}
+              disabled={loading}
+              className="h-9 text-xs border-sidebar-border bg-sidebar hover:bg-sidebar-accent gap-1.5"
+              data-testid="clear-filters-btn"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Clear Filters
+            </Button>
 
-            {activeReport === 'date-utilization' && (
-              <div className="flex items-center gap-2">
-                <span className="text-[11px] font-bold uppercase text-muted-foreground">Granularity:</span>
-                <div className="inline-flex rounded-md bg-sidebar border border-sidebar-border p-0.5">
-                  {(['daily', 'weekly', 'monthly'] as DatePeriodType[]).map((pt) => (
-                    <button
-                      key={pt}
-                      type="button"
-                      onClick={() => onDraftChange((p) => ({ ...p, periodType: pt }))}
-                      className={`px-2.5 py-1 rounded text-xs font-semibold capitalize transition-colors ${
-                        draftFilters.periodType === pt
-                          ? 'bg-crimson text-white'
-                          : 'text-muted-foreground hover:text-white'
-                      }`}
-                    >
-                      {pt}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Selected Filters Summary */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            {activeChips.length === 0 ? (
-              <span className="text-[11px] text-muted-foreground">No restrictive filters applied (All studio dates)</span>
-            ) : (
-              activeChips.map((chip) => (
-                <Badge
-                  key={chip.key}
-                  variant="outline"
-                  className="bg-sidebar border-sidebar-border text-zinc-200 text-[11px] gap-1 pr-1.5"
-                >
-                  <span>{chip.label}</span>
-                  <button
-                    type="button"
-                    onClick={() => onQuickRemoveChip(chip.patch)}
-                    className="hover:text-crimson ml-0.5"
-                    aria-label={`Remove ${chip.label}`}
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                </Badge>
-              ))
-            )}
+            <Button
+              type="button"
+              size="sm"
+              onClick={onApply}
+              disabled={loading || customDateIncomplete || customDateInvalid}
+              className="h-9 text-xs bg-crimson hover:bg-crimson/90 text-white font-semibold px-4"
+              data-testid="apply-filters-btn"
+            >
+              Apply Filters
+            </Button>
           </div>
         </div>
+          </div>
+        )}
       </CardContent>
     </Card>
   );

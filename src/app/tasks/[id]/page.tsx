@@ -1,9 +1,10 @@
 "use client";
 
 import React, { useEffect, useState } from 'react';
-import { useParams, useSearchParams } from 'next/navigation';
+import { useParams, useSearchParams, useRouter } from 'next/navigation';
 import { taskNavigationContext } from '@/lib/task-navigation';
 import { useAuth } from '@/context/AuthContext';
+import { formatComplexity, getComplexityBadgeClass, getComplexityIconTextClass } from '@/lib/complexity';
 import { AppSidebar } from '@/components/layout/sidebar';
 import { 
   taskService, 
@@ -11,9 +12,13 @@ import {
   TimeLogItem, 
   TaskTimeSummary, 
   TaskReviewItem, 
-  TaskReworkItem 
+  TaskReworkItem,
+  ActiveTaskSession,
+  DailyWorkLimitSummary
 } from '@/services/taskService';
 import { Version } from '@/lib/types';
+import { TaskKbHistoryDialog } from '@/components/tasks/TaskKbHistoryDialog';
+import { getWorkflowStateMeta } from '@/lib/workflow-status';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -84,13 +89,16 @@ function formatDurationDisplay(hours: number): string {
 
 export default function TaskDetailPage() {
   const { id } = useParams();
+  const router = useRouter();
   const navigationContext = taskNavigationContext(useSearchParams());
   const { toast } = useToast();
-  const { role: authRole, user: authUser } = useAuth();
+  const { role: authRole, user: authUser, loading: authLoading } = useAuth();
   const canViewEstimatedBid = !['Artist', 'QC Artist'].includes(authRole || '');
 
   const [task, setTask] = useState<TaskItem | null>(null);
   const [summary, setSummary] = useState<TaskTimeSummary | null>(null);
+  const [otherActiveTask, setOtherActiveTask] = useState<ActiveTaskSession | null>(null);
+  const [dailyLimit, setDailyLimit] = useState<DailyWorkLimitSummary | null>(null);
   const [logs, setLogs] = useState<TimeLogItem[]>([]);
   const [reviews, setReviews] = useState<TaskReviewItem[]>([]);
   const [reworks, setReworks] = useState<TaskReworkItem[]>([]);
@@ -115,19 +123,68 @@ export default function TaskDetailPage() {
   const [submissionRemarks, setSubmissionRemarks] = useState('');
   const [submittingReview, setSubmittingReview] = useState(false);
 
+  // Zero-Bid Assignment Completion Modal State (Super Admin ONLY)
+  const isSuperAdmin = authRole === 'Super Admin';
+  const [zeroBidModalOpen, setZeroBidModalOpen] = useState(false);
+  const [selectedZeroBidAssignment, setSelectedZeroBidAssignment] = useState<any>(null);
+  const [zeroBidRemarks, setZeroBidRemarks] = useState('');
+  const [completingZeroBid, setCompletingZeroBid] = useState(false);
+  const [kbDialogOpen, setKbDialogOpen] = useState(false);
+
+  const handleOpenZeroBidModal = (assignment: any) => {
+    if (!isSuperAdmin) return;
+    setSelectedZeroBidAssignment(assignment);
+    setZeroBidRemarks('');
+    setZeroBidModalOpen(true);
+  };
+
+  const handleConfirmZeroBidComplete = async () => {
+    if (!isSuperAdmin || !selectedZeroBidAssignment?.assignmentId || !task) return;
+    setCompletingZeroBid(true);
+    try {
+      const res = await taskService.completeZeroBidAssignment(selectedZeroBidAssignment.assignmentId, {
+        taskId: task.taskId,
+        remarks: zeroBidRemarks.trim() || undefined
+      });
+      toast({
+        title: 'Assignment Marked Completed',
+        description: res?.message || `${selectedZeroBidAssignment.artistName}'s zero-Bid assignment has been completed.`
+      });
+      setZeroBidModalOpen(false);
+      await fetchTaskDetails();
+      router.refresh();
+    } catch (err: any) {
+      toast({
+        title: 'Completion Failed',
+        description: err.message || 'Failed to mark zero-Bid assignment as Completed.',
+        variant: 'destructive'
+      });
+    } finally {
+      setCompletingZeroBid(false);
+    }
+  };
+
   const fetchTaskDetails = async () => {
     if (!id) return;
     try {
-      const [t, sum, l, revHist, v, tl] = await Promise.all([
+      const [t, sum, l, revHist, v, tl, activeSess, dailyStatus] = await Promise.all([
         taskService.getById(id as string),
         taskService.getTaskTimeSummary(id as string, authRole === 'Artist' ? (authUser?.userId || authUser?.id) : undefined),
         taskService.getTimeLogs(id as string),
         taskService.getTaskReviewHistory(id as string),
         taskService.getVersions(id as string),
-        taskService.getTimeline(id as string)
+        taskService.getTimeline(id as string),
+        taskService.getActiveWorkSession(),
+        taskService.getDailyWorkStatus()
       ]);
       setTask(t);
       setSummary(sum);
+      setDailyLimit(dailyStatus);
+      if (activeSess && Number(activeSess.taskId) !== Number(id)) {
+        setOtherActiveTask(activeSess);
+      } else {
+        setOtherActiveTask(null);
+      }
       const filteredLogs = authRole === 'Artist' ? l.filter((log: any) => Number(log.userId) === Number(authUser?.userId || authUser?.id)) : l;
       setLogs(filteredLogs);
       setReviews(revHist.reviews || []);
@@ -142,8 +199,10 @@ export default function TaskDetailPage() {
   };
 
   useEffect(() => {
-    fetchTaskDetails();
-  }, [id]);
+    if (!authLoading) {
+      fetchTaskDetails();
+    }
+  }, [id, authLoading]);
 
   const [liveSeconds, setLiveSeconds] = useState(0);
 
@@ -205,9 +264,11 @@ export default function TaskDetailPage() {
 
     if (res.success) {
       toast({ title: 'Work Session Started', description: 'Timer is now running for this task.' });
-      fetchTaskDetails();
+      await fetchTaskDetails();
+      router.refresh();
     } else {
-      toast({ title: 'Timer Error', description: res.message || 'Failed to start timer', variant: 'destructive' });
+      toast({ title: 'Cannot Start Task', description: res.message || 'Failed to start timer', variant: 'destructive' });
+      await fetchTaskDetails();
     }
   };
 
@@ -219,10 +280,12 @@ export default function TaskDetailPage() {
 
     if (res.success) {
       const hrs = res.timeLog?.hoursWorked || 0;
-      toast({ title: 'Work Session Stopped', description: `Recorded ${hrs} hrs of work time.` });
+      toast({ title: 'Task Paused', description: `Session paused. Recorded ${hrs} hrs of work time. You may now start another task.` });
       await fetchTaskDetails();
+      router.refresh();
     } else {
-      toast({ title: 'Timer Error', description: res.message || 'Failed to stop timer', variant: 'destructive' });
+      toast({ title: 'Timer Error', description: res.message || 'Failed to pause timer', variant: 'destructive' });
+      await fetchTaskDetails();
     }
   };
 
@@ -270,7 +333,8 @@ export default function TaskDetailPage() {
 
     if (res.success) {
       toast({ title: 'Task Reopened', description: `Task ${task.taskCode} reopened for Client Revision.` });
-      fetchTaskDetails();
+      await fetchTaskDetails();
+      router.refresh();
     } else {
       toast({ title: 'Error', description: res.message || 'Failed to reopen task', variant: 'destructive' });
     }
@@ -288,7 +352,8 @@ export default function TaskDetailPage() {
       toast({ title: 'Submitted for Review', description: `Task ${task.taskCode} has been sent to review queue.` });
       setSubmitModalOpen(false);
       setSubmissionRemarks('');
-      fetchTaskDetails();
+      await fetchTaskDetails();
+      router.refresh();
     } else {
       toast({ title: 'Submission Error', description: res.message || 'Failed to submit task for review', variant: 'destructive' });
     }
@@ -318,13 +383,15 @@ export default function TaskDetailPage() {
   const estimatedBid = summary?.estimatedBid ?? task.estimatedBid ?? (task.estimatedHours ? task.estimatedHours / 8 : 0);
   
   let targetBid = summary?.targetBid ?? task.targetBid ?? (task.targetHours ? task.targetHours / 8 : 0);
-  if (authRole === 'Artist' && task?.assignmentsJson) {
+  const currentUserId = Number(authUser?.userId || authUser?.id || 0);
+  let artistAssignmentRecord: any = null;
+  if (task?.assignmentsJson) {
     try {
       const assignments = typeof task.assignmentsJson === 'string' ? JSON.parse(task.assignmentsJson) : task.assignmentsJson;
       if (Array.isArray(assignments)) {
-        const artistAssignment = assignments.find((a: any) => Number(a.userId) === Number(authUser?.userId || authUser?.id));
-        if (artistAssignment && artistAssignment.targetHours !== undefined) {
-          targetBid = artistAssignment.targetHours / 8;
+        artistAssignmentRecord = assignments.find((a: any) => Number(a.userId) === currentUserId) || null;
+        if (authRole === 'Artist' && artistAssignmentRecord && artistAssignmentRecord.targetHours !== undefined) {
+          targetBid = artistAssignmentRecord.targetHours / 8;
         }
       }
     } catch(e) {}
@@ -333,18 +400,34 @@ export default function TaskDetailPage() {
 
   const statusId = task.statusId;
   const statusName = task.status;
-  const isCompleted = statusId === 4 || statusName === 'Completed';
-  const isReview = statusId === 3 || statusName === 'Review';
-  const isRework = statusId === 5 || statusName === 'Rework';
-  const isInProgress = statusId === 2 || statusName === 'In Progress';
+  const isTaskCompleted = statusId === 4 || statusName === 'Completed';
+  const isAssignedArtist = currentUserId > 0 && (Boolean(artistAssignmentRecord) || Number(task.assignedArtistId) === currentUserId);
+  const isCompleted = authRole === 'Artist' && artistAssignmentRecord
+    ? Number(artistAssignmentRecord.statusId) === 4
+    : isTaskCompleted;
+  const isReview = !isCompleted && (authRole === 'Artist' && artistAssignmentRecord
+    ? Number(artistAssignmentRecord.statusId) === 3
+    : (statusId === 3 || statusName === 'Review'));
+  const isRework = !isCompleted && !isReview && (authRole === 'Artist' && artistAssignmentRecord
+    ? Number(artistAssignmentRecord.statusId) === 5
+    : (statusId === 5 || statusName === 'Rework'));
+  const isInProgress = !isCompleted && !isReview && !isRework && (authRole === 'Artist' && artistAssignmentRecord
+    ? Number(artistAssignmentRecord.statusId) === 2
+    : (statusId === 2 || statusName === 'In Progress'));
+  const isPaused = isInProgress && !hasActiveSession;
+  const blockedByOtherActive = Boolean(otherActiveTask && Number(otherActiveTask.taskId) !== Number(task.taskId));
+
+  const canReopenClientRevision =
+    (['Super Admin', 'Admin', 'Production Head', 'Team Lead'].includes(authRole || '') && isTaskCompleted) ||
+    (authRole === 'Artist' && isAssignedArtist && isCompleted);
 
   return (
     <div className="flex h-screen bg-background overflow-hidden">
       <AppSidebar activePath={navigationContext.activePath} />
-      <main className="flex-1 overflow-y-auto">
-        <div className="p-8 space-y-8 animate-fade-in-up-sm">
-          <Button variant="ghost" asChild className="mb-4">
-            <Link href={navigationContext.workbenchHref}><ArrowLeft className="w-4 h-4 mr-2" /> Back to Workbench</Link>
+      <main data-app-scroll-container="main" className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden">
+        <div className="p-8 space-y-8">
+          <Button variant="ghost" asChild className="mb-4" data-testid="task-detail-back-btn">
+            <Link href={navigationContext.workbenchHref}><ArrowLeft className="w-4 h-4 mr-2" /> {navigationContext.backLabel}</Link>
           </Button>
 
           <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
@@ -377,7 +460,7 @@ export default function TaskDetailPage() {
                       <Pause className="w-4 h-4" /> Stop Running Session
                     </Button>
                   )}
-                  {['Super Admin', 'Production Head', 'Team Lead'].includes(authRole || '') && (
+                  {canReopenClientRevision && (
                     <Button
                       onClick={handleClientRevision}
                       disabled={timerActionLoading}
@@ -389,8 +472,8 @@ export default function TaskDetailPage() {
                 </>
               ) : isReview ? (
                 <>
-                  <Badge variant="outline" className="text-amber-400 border-amber-500/30 gap-1.5 text-sm py-2 px-4 font-semibold animate-pulse">
-                    <Clock className="w-4 h-4 animate-spin" /> Under Review
+                  <Badge variant="outline" className="text-amber-400 border-amber-500/30 gap-1.5 text-sm py-2 px-4 font-semibold">
+                    <Clock className="w-4 h-4" /> Pending Review
                   </Badge>
                   {hasActiveSession && (
                     <Button
@@ -404,7 +487,7 @@ export default function TaskDetailPage() {
                     </Button>
                   )}
                 </>
-              ) : (
+              ) : isAssignedArtist ? (
                 <>
                   {hasActiveSession ? (
                     <div className="flex items-center gap-3 bg-amber-500/10 border border-amber-500/30 px-4 py-2 rounded-lg">
@@ -420,26 +503,48 @@ export default function TaskDetailPage() {
                         disabled={timerActionLoading}
                         className="border-amber-500 text-amber-400 hover:bg-amber-500/20 gap-1 ml-2"
                       >
-                        <Pause className="w-4 h-4" /> PAUSE / STOP
+                        <Pause className="w-4 h-4" /> PAUSE
                       </Button>
                     </div>
                   ) : isRework ? (
                     <Button
                       onClick={handleStartTimer}
-                      disabled={timerActionLoading}
-                      className="bg-purple-600 hover:bg-purple-700 text-white gap-2 font-semibold shadow-lg"
+                      disabled={timerActionLoading || blockedByOtherActive || Boolean(dailyLimit?.limitReached)}
+                      title={dailyLimit?.limitReached ? 'Daily 9-hour working limit reached' : blockedByOtherActive ? `Pause or submit ${otherActiveTask?.taskCode} first` : 'Start working on rework'}
+                      className="bg-purple-600 hover:bg-purple-700 disabled:opacity-40 text-white gap-2 font-semibold shadow-lg"
                     >
                       <Play className="w-4 h-4" /> START REWORK
                     </Button>
                   ) : (
-                    <Button
-                      onClick={handleStartTimer}
-                      disabled={timerActionLoading}
-                      className="bg-green-600 hover:bg-green-700 text-white gap-2 font-semibold shadow-lg"
-                    >
-                      <Play className="w-4 h-4" /> {(summary?.sessionCount || 0) > 0 ? 'RESUME WORK' : 'START WORK'}
-                    </Button>
+                    <div className="flex items-center gap-2">
+                      {isPaused && (
+                        <Badge variant="outline" className="border-sky-500/40 text-sky-300 bg-sky-500/10 text-xs py-1.5 px-3">
+                          Paused
+                        </Badge>
+                      )}
+                      <Button
+                        onClick={handleStartTimer}
+                        disabled={timerActionLoading || blockedByOtherActive || Boolean(dailyLimit?.limitReached)}
+                        title={dailyLimit?.limitReached ? 'Daily 9-hour working limit reached' : blockedByOtherActive ? `Pause or submit ${otherActiveTask?.taskCode} first` : 'Start or resume work timer'}
+                        className="bg-green-600 hover:bg-green-700 disabled:opacity-40 text-white gap-2 font-semibold shadow-lg"
+                      >
+                        <Play className="w-4 h-4" /> {(isPaused || (summary?.sessionCount || 0) > 0) ? 'RESUME WORK' : 'START WORK'}
+                      </Button>
+                    </div>
                   )}
+
+                  {dailyLimit?.limitReached && !hasActiveSession ? (
+                    <span className="text-xs text-red-300 bg-red-500/10 border border-red-500/30 rounded-md px-3 py-1.5">
+                      Daily 9h limit reached ({dailyLimit.usedDisplay} / 9h). Resets {dailyLimit.nextResetDisplay}
+                    </span>
+                  ) : blockedByOtherActive && !hasActiveSession ? (
+                    <Link
+                      href={`/tasks/${otherActiveTask?.taskId}`}
+                      className="text-xs text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-md px-3 py-1.5 hover:bg-amber-500/20"
+                    >
+                      Active task: {otherActiveTask?.taskCode} (pause or submit first)
+                    </Link>
+                  ) : null}
 
                   {(isInProgress || isRework) && (
                     <Button
@@ -450,9 +555,21 @@ export default function TaskDetailPage() {
                     </Button>
                   )}
                 </>
+              ) : (
+                <Badge
+                  variant="outline"
+                  className={cn(
+                    "gap-1.5 text-sm py-2 px-4 font-semibold uppercase",
+                    isRework ? "text-purple-400 border-purple-500/30 bg-purple-500/10" :
+                    isInProgress ? "text-blue-400 border-blue-500/30 bg-blue-500/10" :
+                    "text-green-400 border-green-500/30 bg-green-500/10"
+                  )}
+                >
+                  {isRework ? 'In Rework' : (task.status || 'Active')}
+                </Badge>
               )}
 
-              {!isCompleted && !isReview && (
+              {!isCompleted && !isReview && isAssignedArtist && (
                 <Dialog open={logModalOpen} onOpenChange={setLogModalOpen}>
                   <DialogTrigger asChild>
                     <Button variant="outline" className="border-sidebar-border text-white hover:bg-sidebar-accent">
@@ -569,6 +686,8 @@ export default function TaskDetailPage() {
                         ? 'Review'
                         : hasActiveSession
                         ? 'In Progress (Active Session)'
+                        : isRework
+                        ? 'Rework'
                         : (task.status || 'Unassigned')}
                     </p>
                   </div>
@@ -577,29 +696,15 @@ export default function TaskDetailPage() {
                   <Layers className="text-blue-500 w-4 h-4" />
                   <div><p className="text-[10px] text-muted-foreground uppercase font-bold">Priority</p><p className="text-white text-sm font-semibold">{task.priority || 'Medium'}</p></div>
                 </div>
-                {task.complexity && (
-                  <div className="flex items-center gap-3">
-                    <Target className={cn(
-                      "w-4 h-4",
-                      task.complexity.toLowerCase().includes('hard') ? "text-red-400" :
-                      task.complexity.toLowerCase().includes('mid') ? "text-yellow-400" :
-                      task.complexity.toLowerCase().includes('easy') ? "text-green-400" :
-                      "text-blue-400"
-                    )} />
-                    <div>
-                      <p className="text-[10px] text-muted-foreground uppercase font-bold">Complexity</p>
-                      <Badge variant="outline" className={cn(
-                        "uppercase text-[10px] font-bold mt-0.5",
-                        task.complexity.toLowerCase().includes('hard') ? "text-red-400 border-red-400/30 bg-red-400/10" :
-                        task.complexity.toLowerCase().includes('mid') ? "text-yellow-400 border-yellow-400/30 bg-yellow-400/10" :
-                        task.complexity.toLowerCase().includes('easy') ? "text-green-400 border-green-400/30 bg-green-400/10" :
-                        "text-blue-400 border-blue-400/30 bg-blue-400/10"
-                      )}>
-                        {task.complexity}
-                      </Badge>
-                    </div>
+                <div className="flex items-center gap-3">
+                  <Target className={cn("w-4 h-4", getComplexityIconTextClass(task.complexity))} />
+                  <div>
+                    <p className="text-[10px] text-muted-foreground uppercase font-bold">Complexity</p>
+                    <Badge variant="outline" className={cn("uppercase text-[10px] font-bold mt-0.5", getComplexityBadgeClass(task.complexity))}>
+                      {formatComplexity(task.complexity)}
+                    </Badge>
                   </div>
-                )}
+                </div>
                 <div className="flex items-center gap-3">
                   <Calendar className="text-emerald-500 w-4 h-4" />
                   <div>
@@ -645,12 +750,80 @@ export default function TaskDetailPage() {
             </Card>
           </div>
 
+          {isSuperAdmin && (() => {
+            let parsedAssignments: any[] = [];
+            try {
+              const raw = typeof task.assignmentsJson === 'string' ? JSON.parse(task.assignmentsJson) : task.assignmentsJson;
+              if (Array.isArray(raw)) parsedAssignments = raw;
+            } catch {}
+            if (parsedAssignments.length === 0) return null;
+
+            return (
+              <Card className="bg-card border border-sidebar-border">
+                <CardHeader className="pb-3">
+                  <CardTitle className="text-sm uppercase tracking-widest text-muted-foreground">
+                    Artist Assignments & Zero-Bid Completion Control
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="space-y-2">
+                  {parsedAssignments.map((a: any) => {
+                    const targetHrs = Number(a.targetHours ?? 0);
+                    const targetBidVal = targetHrs / 8;
+                    const isEligibleZeroBid = Boolean(a.assignmentId) && targetHrs === 0 && Number(a.statusId) !== 4;
+                    const assignStatusLabel = a.status || (Number(a.statusId) === 4 ? 'Completed' : 'Assigned');
+
+                    return (
+                      <div
+                        key={a.assignmentId || `${a.userId}-${a.artistName}`}
+                        className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3 rounded-lg bg-sidebar-accent/20 border border-sidebar-border/60"
+                      >
+                        <div className="flex flex-wrap items-center gap-3">
+                          <span className="font-semibold text-sm text-white">{a.artistName || `User #${a.userId}`}</span>
+                          <Badge
+                            variant="outline"
+                            className={cn(
+                              "uppercase text-[10px] font-bold border-sidebar-border",
+                              Number(a.statusId) === 4 ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/30" :
+                              Number(a.statusId) === 3 ? "bg-amber-500/15 text-amber-400 border-amber-500/30" :
+                              Number(a.statusId) === 2 ? "bg-blue-500/15 text-blue-400 border-blue-500/30" :
+                              Number(a.statusId) === 5 ? "bg-purple-500/15 text-purple-400 border-purple-500/30" :
+                              "bg-sidebar-accent text-muted-foreground"
+                            )}
+                          >
+                            {assignStatusLabel}
+                          </Badge>
+                          <span className="text-xs font-mono text-muted-foreground">
+                            Target: <strong className={targetHrs === 0 ? "text-amber-400" : "text-white"}>{targetBidVal.toFixed(2)} Bid</strong> ({targetHrs.toFixed(2)} hrs)
+                          </span>
+                        </div>
+
+                        {isEligibleZeroBid && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => handleOpenZeroBidModal(a)}
+                            className="border-emerald-500/40 text-emerald-400 hover:bg-emerald-500/15 hover:text-emerald-300 font-semibold gap-1.5 shrink-0"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" /> Mark as Complete
+                          </Button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </CardContent>
+              </Card>
+            );
+          })()}
+
           <Tabs defaultValue="logs" className="w-full">
             <TabsList className="bg-sidebar border border-sidebar-border">
               <TabsTrigger value="timeline"><Activity className="w-4 h-4 mr-2" /> Activity Timeline</TabsTrigger>
               <TabsTrigger value="logs"><History className="w-4 h-4 mr-2" /> Time Logs ({logs.length})</TabsTrigger>
               <TabsTrigger value="reviews"><CheckCircle2 className="w-4 h-4 mr-2" /> Reviews & Reworks ({reviews.length})</TabsTrigger>
               <TabsTrigger value="versions"><Layers className="w-4 h-4 mr-2" /> Versions ({versions.length})</TabsTrigger>
+              <TabsTrigger value="kb-client" data-testid="tab-kb-client">
+                KB &amp; Client History ({Number(task.internalKbCount || 0) + Number(task.clientKbCount || 0)})
+              </TabsTrigger>
             </TabsList>
 
             <TabsContent value="logs" className="mt-6">
@@ -937,7 +1110,50 @@ export default function TaskDetailPage() {
                 </CardContent>
               </Card>
             </TabsContent>
+
+            <TabsContent value="kb-client" className="mt-6">
+              <Card className="bg-card border border-sidebar-border">
+                <CardContent className="p-6 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-3">
+                      {task.workflowStatus && (
+                        <Badge variant="outline" className={cn('text-xs', getWorkflowStateMeta(task.workflowStatus).badgeClass)}>
+                          {getWorkflowStateMeta(task.workflowStatus).label}
+                        </Badge>
+                      )}
+                      <span className="text-xs text-muted-foreground font-mono">
+                        Lead KB: <strong className="text-orange-300">{task.leadKbCount ?? 0}</strong> | Sup KB:{' '}
+                        <strong className="text-rose-300">{task.supKbCount ?? 0}</strong> | Legacy Internal:{' '}
+                        <strong className="text-amber-300">{task.legacyInternalKbCount ?? 0}</strong> | Client KB:{' '}
+                        <strong className="text-red-300">{task.clientKbCount ?? 0}</strong>
+                      </span>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setKbDialogOpen(true)}
+                      className="border-sidebar-border text-white text-xs"
+                      data-testid="open-task-kb-dialog-btn"
+                    >
+                      Open Full KB &amp; Client Audit Modal
+                    </Button>
+                  </div>
+                  {(task.holdReason || task.omitReason) && (
+                    <div className="p-3 rounded bg-sidebar border border-sidebar-border text-xs">
+                      {task.holdReason && <p className="text-yellow-300">Hold Reason: {task.holdReason}</p>}
+                      {task.omitReason && <p className="text-neutral-300">Omit Reason: {task.omitReason}</p>}
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+            </TabsContent>
           </Tabs>
+
+          <TaskKbHistoryDialog
+            taskId={task.taskId}
+            open={kbDialogOpen}
+            onOpenChange={setKbDialogOpen}
+          />
 
           {/* Submit for Review Modal */}
           <Dialog open={submitModalOpen} onOpenChange={setSubmitModalOpen}>
@@ -996,6 +1212,83 @@ export default function TaskDetailPage() {
                   </Button>
                 </DialogFooter>
               </form>
+            </DialogContent>
+          </Dialog>
+
+          {/* Zero-Bid Assignment Completion Confirmation Modal (Super Admin ONLY) */}
+          <Dialog open={zeroBidModalOpen} onOpenChange={setZeroBidModalOpen}>
+            <DialogContent className="bg-sidebar border-sidebar-border text-white sm:max-w-[460px]">
+              <DialogHeader>
+                <DialogTitle className="text-lg font-headline flex items-center gap-2 text-emerald-400">
+                  <CheckCircle2 className="w-5 h-5" /> Mark Zero-Bid Assignment Complete
+                </DialogTitle>
+                <DialogDescription className="text-muted-foreground">
+                  Confirm marking this zero-Bid assignment as Completed so Task, Shot, and Project completion recalculate accurately.
+                </DialogDescription>
+              </DialogHeader>
+
+              <div className="space-y-4 py-2">
+                <div className="p-3.5 rounded-lg bg-card/60 border border-sidebar-border space-y-2 text-xs">
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">Affected Artist:</span>
+                    <span className="font-semibold text-white">{selectedZeroBidAssignment?.artistName || 'Artist'}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">Task / Shot:</span>
+                    <span className="font-mono font-semibold text-white">
+                      {task?.taskCode} {task?.shotCode ? `(${task.shotCode})` : ''}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">Allocated Target Bid:</span>
+                    <span className="font-mono font-semibold text-emerald-400">
+                      {((Number(selectedZeroBidAssignment?.targetHours || 0)) / 8).toFixed(2)} Bid ({Number(selectedZeroBidAssignment?.targetHours || 0).toFixed(2)} hrs)
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">Current Assignment Status:</span>
+                    <span className="font-semibold text-amber-400">{selectedZeroBidAssignment?.status || 'Assigned'}</span>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="taskDetailZeroBidRemarks" className="text-xs font-semibold uppercase text-muted-foreground">
+                    Audit Remarks (Optional)
+                  </Label>
+                  <Textarea
+                    id="taskDetailZeroBidRemarks"
+                    placeholder="Reason for completing zero-Bid assignment..."
+                    value={zeroBidRemarks}
+                    onChange={(e) => setZeroBidRemarks(e.target.value)}
+                    maxLength={300}
+                    className="bg-card border-sidebar-border text-white min-h-[80px]"
+                  />
+                </div>
+
+                <div className="p-3 rounded bg-emerald-500/10 border border-emerald-500/20 text-xs text-emerald-200 leading-relaxed">
+                  Only this artist&apos;s assignment will be marked <strong>Completed</strong>. Other artists assigned to this task will not be affected.
+                </div>
+              </div>
+
+              <DialogFooter className="pt-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setZeroBidModalOpen(false)}
+                  disabled={completingZeroBid}
+                  className="border-sidebar-border text-white hover:bg-sidebar-accent"
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  onClick={handleConfirmZeroBidComplete}
+                  disabled={completingZeroBid}
+                  className="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold"
+                >
+                  {completingZeroBid ? 'Completing...' : 'Confirm Mark Complete'}
+                </Button>
+              </DialogFooter>
             </DialogContent>
           </Dialog>
         </div>

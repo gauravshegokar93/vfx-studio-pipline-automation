@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { AppSidebar } from '@/components/layout/sidebar';
 import { useAuth } from '@/context/AuthContext';
+import { usePersistentPageState, useScrollRestoration } from '@/hooks/usePersistentPageState';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -36,12 +37,46 @@ export default function ProductionProjectsPage() {
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
 
-  // Filters for Project List
-  const [searchQuery, setSearchQuery] = useState<string>('');
-  const [statusFilter, setStatusFilter] = useState<string>('all');
+  // Filters & Hierarchy Navigation (persisted per tab & synced to URL)
+  const {
+    state: filterState,
+    updateFields: updateFilterState,
+    hydrated,
+  } = usePersistentPageState({
+    pageKey: '/projects',
+    urlKeys: ['searchQuery', 'statusFilter', 'activeProjectId', 'selectedReelId', 'selectedSequenceId'],
+    defaults: {
+      searchQuery: '',
+      statusFilter: 'all',
+      activeProjectId: '',
+      selectedReelId: 'all',
+      selectedSequenceId: 'all',
+      shotSearchQuery: '',
+    },
+  });
 
-  // Detail View State
-  const [activeProjectId, setActiveProjectId] = useState<string | number | null>(null);
+  const searchQuery = filterState.searchQuery;
+  const statusFilter = filterState.statusFilter;
+  const activeProjectId = filterState.activeProjectId || null;
+  const selectedReelId = filterState.selectedReelId;
+  const selectedSequenceId = filterState.selectedSequenceId;
+  const shotSearchQuery = filterState.shotSearchQuery;
+
+  const setSearchQuery = (val: string) => updateFilterState({ searchQuery: val });
+  const setStatusFilter = (val: string) => updateFilterState({ statusFilter: val });
+  const setActiveProjectId = (val: string | number | null) =>
+    updateFilterState({
+      activeProjectId: val ? String(val) : '',
+      selectedReelId: 'all',
+      selectedSequenceId: 'all',
+      shotSearchQuery: '',
+    });
+  const setSelectedReelId = (val: string | number) =>
+    updateFilterState({ selectedReelId: String(val), selectedSequenceId: 'all' });
+  const setSelectedSequenceId = (val: string | number) =>
+    updateFilterState({ selectedSequenceId: String(val) });
+  const setShotSearchQuery = (val: string) => updateFilterState({ shotSearchQuery: val });
+
   const [detailLoading, setDetailLoading] = useState<boolean>(false);
   const [activeProjectData, setActiveProjectData] = useState<{
     project: DBProject;
@@ -77,15 +112,43 @@ export default function ProductionProjectsPage() {
     }
   };
 
-  // Hierarchy Navigation inside Detail View
-  const [selectedReelId, setSelectedReelId] = useState<string | number | 'all'>('all');
-  const [selectedSequenceId, setSelectedSequenceId] = useState<string | number | 'all'>('all');
-  const [shotSearchQuery, setShotSearchQuery] = useState<string>('');
-
   // Fetch Projects List on Mount
   useEffect(() => {
+    if (!hydrated) return;
     loadProjects();
-  }, []);
+  }, [hydrated]);
+
+  // Restore project detail if returning to activeProjectId
+  useEffect(() => {
+    if (!hydrated || !activeProjectId) {
+      if (!activeProjectId) setActiveProjectData(null);
+      return;
+    }
+    if (activeProjectData && String(activeProjectData.project.id) === String(activeProjectId)) return;
+    let mounted = true;
+    setDetailLoading(true);
+    projectService.getProjectHierarchy(activeProjectId)
+      .then((res) => {
+        if (mounted && res.success) {
+          setActiveProjectData({
+            project: res.project,
+            reels: res.reels || [],
+            sequences: res.sequences || [],
+            shots: res.shots || [],
+          });
+        }
+      })
+      .catch((err) => console.error('[ProjectsPage] Restore hierarchy error:', err))
+      .finally(() => {
+        if (mounted) setDetailLoading(false);
+      });
+    return () => { mounted = false; };
+  }, [hydrated, activeProjectId]);
+
+  useScrollRestoration({
+    pageKey: '/projects',
+    isReady: hydrated && !loading && (!activeProjectId || !detailLoading),
+  });
 
   const loadProjects = async () => {
     setLoading(true);
@@ -105,9 +168,6 @@ export default function ProductionProjectsPage() {
   const handleSelectProject = async (projectId: string | number) => {
     setActiveProjectId(projectId);
     setDetailLoading(true);
-    setSelectedReelId('all');
-    setSelectedSequenceId('all');
-    setShotSearchQuery('');
     try {
       const res = await projectService.getProjectHierarchy(projectId);
       if (res.success) {
@@ -209,7 +269,7 @@ export default function ProductionProjectsPage() {
   return (
     <div className="flex h-screen bg-background overflow-hidden">
       <AppSidebar />
-      <main className="flex-1 overflow-y-auto bg-slate-950/40">
+      <main data-app-scroll-container="main" className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden bg-slate-950/40">
         <div className="p-8 space-y-6 max-w-7xl mx-auto">
           {/* Header */}
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-border/40 pb-6">

@@ -3,6 +3,7 @@ import './globals.css';
 import { DatabaseSync } from '@/components/layout/database-sync';
 import { AuthProvider } from '@/context/AuthContext';
 import { AuthGuard } from '@/components/auth/AuthGuard';
+import { SessionHeartbeatTracker } from '@/components/auth/SessionHeartbeatTracker';
 import { Toaster } from '@/components/ui/toaster';
 
 export const metadata: Metadata = {
@@ -28,6 +29,7 @@ export default function RootLayout({
             {children}
           </DatabaseSync> */}
           <AuthGuard>
+            <SessionHeartbeatTracker />
             {children}
           </AuthGuard>
         </AuthProvider>

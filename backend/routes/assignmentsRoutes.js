@@ -3,7 +3,9 @@ const router = express.Router();
 
 const authMiddleware = require('../middleware/authMiddleware');
 const { sql, config } = require('../config/db');
+const { getUsersLeaveCoverageForDate } = require('../services/leaveHolidayService');
 const { logTaskHistory, createNotification } = require('../utils/historyHelper');
+const { syncTaskMasterStatusInTx } = require('../utils/taskStatusHelper');
 
 // secured: roles that can WRITE assignments
 function secured(handler) {
@@ -262,6 +264,28 @@ async function assignTask(req, res) {
       }
     }
 
+    // H: Check Today's Approved Leave Coverage (Block Full Day; warn Half Day)
+    let assignLeaveWarning = null;
+    try {
+      const { coverageMap } = await getUsersLeaveCoverageForDate(transaction, [parsedUserId]);
+      const cov = coverageMap.get(parsedUserId);
+      if (cov?.onLeave) {
+        const primaryLeave = cov.leaves?.[0] || {};
+        if (cov.dayPortion === 'FULL_DAY') {
+          await transaction.rollback();
+          return res.status(409).json({
+            success: false,
+            code: 'ARTIST_ON_APPROVED_LEAVE',
+            message: `Cannot assign task: ${artist.FullName} is on approved Full Day ${primaryLeave.leaveType || ''} leave today (${cov.date}).`,
+            leaveToday: cov
+          });
+        }
+        assignLeaveWarning = `${artist.FullName} has an approved ${cov.dayPortionLabel} (${primaryLeave.leaveType || 'Leave'}) leave today (${cov.date}).`;
+      }
+    } catch (leaveErr) {
+      console.warn('[assignTask] Non-fatal leave check error:', leaveErr?.message);
+    }
+
     // 7. Duplicate Assignment Protection
     const checkAssignReq = new sql.Request(transaction);
     checkAssignReq.input('TaskId', sql.BigInt, parsedTaskId);
@@ -337,22 +361,11 @@ async function assignTask(req, res) {
       )
     `);
 
-    // 10. Update TaskMaster Status
-    const updateTaskReq = new sql.Request(transaction);
-    updateTaskReq.input('TaskId', sql.BigInt, parsedTaskId);
-    updateTaskReq.input('StatusID', sql.BigInt, assignedStatusId);
-    updateTaskReq.input('ModifiedBy', sql.BigInt, assignedBy);
-
-    await updateTaskReq.query(`
-      UPDATE TaskMaster
-      SET StatusID = @StatusID,
-          ModifiedBy = @ModifiedBy,
-          ModifiedDate = SYSDATETIME()
-      WHERE TaskID = @TaskId
-    `);
+    // 10. Synchronize TaskMaster Status via authoritative assignment rule
+    const syncRes = await syncTaskMasterStatusInTx(transaction, parsedTaskId, assignedBy);
 
     // 11. Log History & Notify
-    await logTaskHistory(transaction, parsedTaskId, task.StatusID, assignedStatusId, assignedBy, 'Assigned to artist');
+    await logTaskHistory(transaction, parsedTaskId, task.StatusID, syncRes.newStatusId, assignedBy, 'Assigned to artist');
     await createNotification(transaction, parsedUserId, 'NEW_ASSIGNMENT', 'New Assignment', `You have been assigned to task ${task.TaskCode || parsedTaskId}.`, parsedTaskId);
 
     await transaction.commit();
@@ -360,6 +373,7 @@ async function assignTask(req, res) {
     return res.json({
       success: true,
       message: 'Task assigned successfully',
+      leaveWarning: assignLeaveWarning,
       assignment: {
         taskId: parsedTaskId,
         userId: parsedUserId,
@@ -589,12 +603,8 @@ async function adjustTarget(req, res) {
         VALUES (@TaskId, @UserId, @AssignedBy, GETDATE(), @StatusID, @TargetHours, @Remarks)
       `);
 
-      // Update TaskMaster StatusID to Assigned (1) if unassigned
-      if (!task.StatusID || task.StatusID === 0) {
-        const updateTaskReq = new sql.Request(transaction);
-        updateTaskReq.input('TaskId', sql.BigInt, parsedTaskId);
-        await updateTaskReq.query(`UPDATE TaskMaster SET StatusID = 1 WHERE TaskID = @TaskId`);
-      }
+      // Synchronize TaskMaster StatusID with authoritative assignment statuses
+      await syncTaskMasterStatusInTx(transaction, parsedTaskId, assignedBy);
 
       // Log TaskAssignmentHistory
       const insertHistReq = new sql.Request(transaction);
@@ -838,7 +848,45 @@ async function getEligibleArtists(req, res) {
       });
     }
 
-    return res.json({ success: true, items: eligibleArtists });
+    let eligibleCoverageMap = new Map();
+    let eligibleHoliday = null;
+    try {
+      const covRes = await getUsersLeaveCoverageForDate(
+        pool,
+        eligibleArtists.map(a => Number(a.userId))
+      );
+      eligibleCoverageMap = covRes.coverageMap || new Map();
+      if (covRes.holidayInfo) {
+        eligibleHoliday = {
+          holidayNames: covRes.holidayInfo.holidayNames,
+          firstHalf: covRes.holidayInfo.firstHalf,
+          secondHalf: covRes.holidayInfo.secondHalf,
+          items: (covRes.holidayInfo.items || []).map(h => ({
+            id: String(h.HolidayId),
+            name: h.HolidayName,
+            description: h.Description || null
+          }))
+        };
+      }
+    } catch (leaveErr) {
+      console.warn('[getEligibleArtists] Non-fatal leave coverage error:', leaveErr?.message);
+    }
+    const enrichedArtists = eligibleArtists.map(a => {
+      const cov = eligibleCoverageMap.get(Number(a.userId));
+      const onLeave = Boolean(cov?.onLeave);
+      return {
+        ...a,
+        onLeaveToday: onLeave,
+        leaveStatusToday: onLeave ? cov : null,
+        holidayToday: eligibleHoliday
+      };
+    });
+
+    return res.json({
+      success: true,
+      items: enrichedArtists,
+      holidayToday: eligibleHoliday
+    });
   } catch (err) {
     console.error('[getEligibleArtists] Error:', err);
     return res.status(500).json({ success: false, message: 'Failed to fetch eligible artists' });
@@ -938,43 +986,8 @@ async function unassignTask(req, res) {
       DELETE FROM TaskAssignment WHERE AssignmentID = @AssignmentID
     `);
 
-    // 5. Update TaskMaster Status based on remaining active assignments
-    const remainingReq = new sql.Request(transaction);
-    remainingReq.input('TaskId', sql.BigInt, taskId);
-    const remainingRes = await remainingReq.query(`
-      SELECT StatusID FROM TaskAssignment WHERE TaskID = @TaskId
-    `);
-
-    const updateTaskReq = new sql.Request(transaction);
-    updateTaskReq.input('TaskId', sql.BigInt, taskId);
-    updateTaskReq.input('ModifiedBy', sql.BigInt, assignedBy);
-
-    if (remainingRes.recordset.length === 0) {
-      // No remaining artists -> set Status to NULL (Unassigned)
-      await updateTaskReq.query(`
-        UPDATE TaskMaster
-        SET StatusID = NULL,
-            ModifiedBy = @ModifiedBy,
-            ModifiedDate = GETDATE()
-        WHERE TaskID = @TaskId
-      `);
-    } else {
-      // Other artists remain assigned -> update TaskMaster status accordingly
-      const statuses = remainingRes.recordset.map(r => Number(r.StatusID));
-      let newStatus = 1; // Assigned
-      if (statuses.includes(2)) newStatus = 2; // In Progress
-      else if (statuses.includes(5)) newStatus = 5; // Rework
-      else if (statuses.includes(3)) newStatus = 3; // Review
-
-      updateTaskReq.input('StatusID', sql.BigInt, newStatus);
-      await updateTaskReq.query(`
-        UPDATE TaskMaster
-        SET StatusID = @StatusID,
-            ModifiedBy = @ModifiedBy,
-            ModifiedDate = GETDATE()
-        WHERE TaskID = @TaskId
-      `);
-    }
+    // 5. Synchronize TaskMaster Status based on remaining active assignments
+    await syncTaskMasterStatusInTx(transaction, taskId, assignedBy);
 
     await transaction.commit();
 
@@ -1074,11 +1087,33 @@ async function reassignRemainingBid(req, res) {
     const userReq = new sql.Request(transaction);
     userReq.input('NewUserId', sql.BigInt, parsedNewUserId);
     const userResult = await userReq.query(`
-      SELECT UserId, IsActive FROM UserMaster WHERE UserId = @NewUserId
+      SELECT UserId, FullName, IsActive FROM UserMaster WHERE UserId = @NewUserId
     `);
     if (userResult.recordset.length === 0 || !userResult.recordset[0].IsActive) {
       await transaction.rollback();
       return res.status(400).json({ success: false, message: 'New user is invalid or inactive' });
+    }
+
+    // Check Today's Approved Leave Coverage for target artist
+    let reassignLeaveWarning = null;
+    try {
+      const { coverageMap } = await getUsersLeaveCoverageForDate(transaction, [parsedNewUserId]);
+      const cov = coverageMap.get(parsedNewUserId);
+      if (cov?.onLeave) {
+        const primaryLeave = cov.leaves?.[0] || {};
+        if (cov.dayPortion === 'FULL_DAY') {
+          await transaction.rollback();
+          return res.status(409).json({
+            success: false,
+            code: 'ARTIST_ON_APPROVED_LEAVE',
+            message: `Cannot reassign task: ${userResult.recordset[0].FullName || 'Artist'} is on approved Full Day ${primaryLeave.leaveType || ''} leave today (${cov.date}).`,
+            leaveToday: cov
+          });
+        }
+        reassignLeaveWarning = `${userResult.recordset[0].FullName || 'Artist'} has an approved ${cov.dayPortionLabel} (${primaryLeave.leaveType || 'Leave'}) leave today (${cov.date}).`;
+      }
+    } catch (leaveErr) {
+      console.warn('[reassignRemainingBid] Non-fatal leave check error:', leaveErr?.message);
     }
 
     // 3. Duplicate Assignment Protection for new user
@@ -1233,49 +1268,10 @@ async function reassignRemainingBid(req, res) {
       )
     `);
 
-    // 11. Evaluate TaskMaster Status
-    // The task must NOT remain globally locked as Completed if a new artist still needs to execute the transferred work.
-    const taskStatusReq = new sql.Request(transaction);
-    taskStatusReq.input('TaskId', sql.BigInt, taskId);
-    const taskStatusRes = await taskStatusReq.query(`
-      SELECT StatusID FROM TaskMaster WHERE TaskID = @TaskId
-    `);
-    const currentTaskStatusId = taskStatusRes.recordset[0]?.StatusID;
-
-    if (currentTaskStatusId === 4) { // 4 = Completed
-      // Check for any active assignments to determine the appropriate workflow status
-      const checkActiveReq = new sql.Request(transaction);
-      checkActiveReq.input('TaskId', sql.BigInt, taskId);
-      const checkActiveRes = await checkActiveReq.query(`
-        SELECT StatusID FROM TaskAssignment WHERE TaskID = @TaskId
-      `);
-      const assignStatuses = checkActiveRes.recordset.map(r => r.StatusID);
-
-      let newGlobalStatusId = assignedStatusId; // Default to Assigned (1)
-      if (assignStatuses.includes(2)) {
-        newGlobalStatusId = 2; // In Progress
-      } else if (assignStatuses.includes(5)) {
-        newGlobalStatusId = 5; // Rework
-      } else if (assignStatuses.includes(3)) {
-        newGlobalStatusId = 3; // Review
-      }
-
-      const updateGlobalReq = new sql.Request(transaction);
-      updateGlobalReq.input('TaskId', sql.BigInt, taskId);
-      updateGlobalReq.input('StatusID', sql.BigInt, newGlobalStatusId);
-      updateGlobalReq.input('ModifiedBy', sql.BigInt, assignedBy);
-      await updateGlobalReq.query(`
-        UPDATE TaskMaster
-        SET StatusID = @StatusID,
-            ModifiedBy = @ModifiedBy,
-            ModifiedDate = SYSDATETIME()
-        WHERE TaskID = @TaskId
-      `);
-
-      // Log the global status change
-      await logTaskHistory(transaction, taskId, currentTaskStatusId, newGlobalStatusId, assignedBy, 'Reopened task due to reassignment of remaining bid');
-    } else {
-      // TaskMaster status is NOT changed merely because a reassignment occurred (unless it was Completed).
+    // 11. Synchronize TaskMaster Status via shared authoritative rule
+    const syncRes = await syncTaskMasterStatusInTx(transaction, taskId, assignedBy);
+    if (syncRes.previousStatusId !== syncRes.newStatusId) {
+      await logTaskHistory(transaction, taskId, syncRes.previousStatusId, syncRes.newStatusId, assignedBy, 'Updated task status after reassignment of remaining bid');
     }
 
     await transaction.commit();
@@ -1283,6 +1279,7 @@ async function reassignRemainingBid(req, res) {
     return res.json({
       success: true,
       message: 'Remaining bid reassigned successfully',
+      leaveWarning: reassignLeaveWarning,
       taskId: taskId,
       originalUserId: origUserId,
       newUserId: parsedNewUserId,
@@ -1303,6 +1300,259 @@ async function reassignRemainingBid(req, res) {
   }
 }
 
+/**
+ * POST /api/assignments/:assignmentId/complete-zero-bid
+ * Super Admin ONLY: Marks a pending/active zero-Bid (TargetHours = 0) artist assignment
+ * as Completed (StatusID = 4) and recalculates TaskMaster and ShotMaster completion.
+ */
+async function completeZeroBidAssignment(req, res) {
+  const adminUserId = req.user?.userId;
+  const requesterRole = (req.user?.roleName || '').trim();
+
+  // Strict Super Admin enforcement (authMiddleware treats Admin like Super Admin, so block explicitly here)
+  if (!adminUserId || requesterRole !== 'Super Admin') {
+    return res.status(403).json({
+      success: false,
+      message: 'Forbidden: Only Super Admin can mark zero-Bid assignments as Completed.'
+    });
+  }
+
+  const assignmentId = parseInt(req.params.assignmentId, 10);
+  if (isNaN(assignmentId) || assignmentId <= 0) {
+    return res.status(400).json({ success: false, message: 'Invalid assignment ID.' });
+  }
+
+  const rawTaskId = req.body?.taskId;
+  let expectedTaskId = null;
+  if (rawTaskId !== undefined && rawTaskId !== null && rawTaskId !== '') {
+    expectedTaskId = parseInt(rawTaskId, 10);
+    if (isNaN(expectedTaskId) || expectedTaskId <= 0) {
+      return res.status(400).json({ success: false, message: 'Invalid taskId provided.' });
+    }
+  }
+
+  const customRemarks = typeof req.body?.remarks === 'string' ? req.body.remarks.trim().slice(0, 300) : '';
+
+  let transaction;
+  try {
+    const pool = await sql.connect(config);
+    transaction = new sql.Transaction(pool);
+    await transaction.begin();
+
+    // Verify in DB that authenticated user is active Super Admin
+    const roleCheckReq = new sql.Request(transaction);
+    roleCheckReq.input('AdminUserId', sql.BigInt, adminUserId);
+    const roleCheckRes = await roleCheckReq.query(`
+      SELECT u.UserId, u.FullName, u.IsActive, r.RoleName
+      FROM UserMaster u
+      LEFT JOIN RoleMaster r ON u.RoleId = r.RoleId
+      WHERE u.UserId = @AdminUserId
+    `);
+
+    if (roleCheckRes.recordset.length === 0) {
+      await transaction.rollback();
+      return res.status(403).json({ success: false, message: 'Forbidden: Authenticated user not found.' });
+    }
+
+    const dbUser = roleCheckRes.recordset[0];
+    if (!dbUser.IsActive || (dbUser.RoleName || '').trim() !== 'Super Admin') {
+      await transaction.rollback();
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden: Only an active Super Admin can mark zero-Bid assignments as Completed.'
+      });
+    }
+
+    // Resolve Completed StatusId (StatusName = 'Completed' -> 4)
+    const statusReq = new sql.Request(transaction);
+    const statusRes = await statusReq.query(`
+      SELECT TOP 1 StatusId FROM StatusMaster WHERE StatusName = 'Completed'
+    `);
+    const completedStatusId = statusRes.recordset[0]?.StatusId || 4;
+
+    // Fetch and lock assignment, task, and shot
+    const assignReq = new sql.Request(transaction);
+    assignReq.input('AssignmentID', sql.BigInt, assignmentId);
+    const assignRes = await assignReq.query(`
+      SELECT ta.AssignmentID,
+             ta.TaskID,
+             ta.UserID AS ArtistUserID,
+             ta.TargetHours,
+             ta.StatusID AS AssignmentStatusID,
+             u.FullName AS ArtistName,
+             tm.TaskCode,
+             tm.ShotID,
+             tm.StatusID AS TaskStatusID,
+             tm.EstimatedHours,
+             tm.DueDate,
+             tm.PriorityID,
+             sh.ShotCode,
+             sh.StatusId AS ShotStatusID
+      FROM TaskAssignment ta WITH (UPDLOCK, HOLDLOCK)
+      JOIN TaskMaster tm WITH (UPDLOCK, HOLDLOCK) ON ta.TaskID = tm.TaskID
+      LEFT JOIN ShotMaster sh WITH (UPDLOCK, HOLDLOCK) ON tm.ShotID = sh.ShotId
+      LEFT JOIN UserMaster u ON ta.UserID = u.UserId
+      WHERE ta.AssignmentID = @AssignmentID
+    `);
+
+    if (assignRes.recordset.length === 0) {
+      await transaction.rollback();
+      return res.status(404).json({ success: false, message: 'Assignment not found.' });
+    }
+
+    const row = assignRes.recordset[0];
+
+    if (expectedTaskId !== null && Number(row.TaskID) !== expectedTaskId) {
+      await transaction.rollback();
+      return res.status(400).json({ success: false, message: 'Assignment does not belong to the specified task.' });
+    }
+
+    // Strictly validate TargetHours === 0 on database record (never trust frontend)
+    const dbTargetHours = Number(row.TargetHours || 0);
+    if (Math.abs(dbTargetHours) > 0.0001) {
+      await transaction.rollback();
+      return res.status(400).json({
+        success: false,
+        message: `Only assignments with zero allocated Target Bid can be marked complete via this action (current Target Hours: ${dbTargetHours.toFixed(2)}).`
+      });
+    }
+
+    // Verify assignment is not already Completed
+    if (Number(row.AssignmentStatusID) === Number(completedStatusId)) {
+      await transaction.rollback();
+      return res.status(409).json({
+        success: false,
+        message: 'This zero-Bid assignment is already marked as Completed.'
+      });
+    }
+
+    // 1. Update ONLY this assignment row to Completed
+    const updateAssignReq = new sql.Request(transaction);
+    updateAssignReq.input('AssignmentID', sql.BigInt, assignmentId);
+    updateAssignReq.input('CompletedStatusID', sql.BigInt, completedStatusId);
+    await updateAssignReq.query(`
+      UPDATE TaskAssignment
+      SET StatusID = @CompletedStatusID
+      WHERE AssignmentID = @AssignmentID
+    `);
+
+    const artistLabel = row.ArtistName || `User #${row.ArtistUserID}`;
+    const baseRemark = `Zero-Bid assignment for ${artistLabel} marked Completed by Super Admin (${dbUser.FullName || 'Super Admin'})`;
+    const auditRemark = customRemarks ? `${baseRemark}: ${customRemarks}` : baseRemark;
+
+    // 2. Record audit trail in TaskAssignmentHistory
+    const histReq = new sql.Request(transaction);
+    histReq.input('TaskID', sql.BigInt, row.TaskID);
+    histReq.input('AssignedToUserID', sql.BigInt, row.ArtistUserID);
+    histReq.input('AssignedByUserID', sql.BigInt, adminUserId);
+    histReq.input('AssignmentType', sql.NVarChar(50), 'Zero-Bid Complete');
+    histReq.input('DueDate', sql.DateTime, row.DueDate || null);
+    histReq.input('EstimatedHours', sql.Decimal(18, 2), 0);
+    histReq.input('PriorityID', sql.BigInt, row.PriorityID || null);
+    histReq.input('StatusID', sql.BigInt, completedStatusId);
+    histReq.input('Remarks', sql.NVarChar(1000), auditRemark.slice(0, 1000));
+    await histReq.query(`
+      INSERT INTO TaskAssignmentHistory (
+        TaskID, AssignedToUserID, AssignedByUserID, AssignmentType,
+        AssignedDate, DueDate, EstimatedHours, PriorityID, StatusID, Remarks, CreatedOn
+      )
+      VALUES (
+        @TaskID, @AssignedToUserID, @AssignedByUserID, @AssignmentType,
+        GETDATE(), @DueDate, @EstimatedHours, @PriorityID, @StatusID, @Remarks, GETDATE()
+      )
+    `);
+
+    // 3. Recompute TaskMaster status via authoritative assignment rule
+    const syncRes = await syncTaskMasterStatusInTx(transaction, row.TaskID, adminUserId);
+    const newTaskStatusId = syncRes.newStatusId ?? Number(row.TaskStatusID);
+    const taskStatusUpdated = syncRes.previousStatusId !== syncRes.newStatusId;
+
+    // Always log to TaskHistory so Task Timeline shows who performed the action and when
+    await logTaskHistory(
+      transaction,
+      row.TaskID,
+      row.TaskStatusID,
+      newTaskStatusId,
+      adminUserId,
+      auditRemark.slice(0, 500)
+    );
+
+    // 4. Recompute ShotMaster status if this task is on a shot and is now Completed
+    let shotStatusUpdated = false;
+    let newShotStatusId = row.ShotStatusID !== null && row.ShotStatusID !== undefined ? Number(row.ShotStatusID) : null;
+
+    if (row.ShotID && Number(newTaskStatusId) === Number(completedStatusId)) {
+      const pendingShotReq = new sql.Request(transaction);
+      pendingShotReq.input('ShotID', sql.BigInt, row.ShotID);
+      pendingShotReq.input('CompletedStatusID', sql.BigInt, completedStatusId);
+      const pendingShotRes = await pendingShotReq.query(`
+        SELECT COUNT(*) AS IncompleteTaskCount
+        FROM TaskMaster tm WITH (UPDLOCK, HOLDLOCK)
+        WHERE tm.ShotID = @ShotID
+          AND ISNULL(tm.IsActive, 1) = 1
+          AND (
+            ISNULL(tm.StatusID, 1) != @CompletedStatusID
+            OR EXISTS (
+              SELECT 1
+              FROM TaskAssignment ta2 WITH (UPDLOCK, HOLDLOCK)
+              WHERE ta2.TaskID = tm.TaskID
+                AND ISNULL(ta2.StatusID, 1) != @CompletedStatusID
+            )
+          )
+      `);
+      const incompleteTasksOnShot = Number(pendingShotRes.recordset[0]?.IncompleteTaskCount || 0);
+
+      if (incompleteTasksOnShot === 0 && Number(row.ShotStatusID) !== Number(completedStatusId)) {
+        const updateShotReq = new sql.Request(transaction);
+        updateShotReq.input('ShotID', sql.BigInt, row.ShotID);
+        updateShotReq.input('CompletedStatusID', sql.BigInt, completedStatusId);
+        await updateShotReq.query(`
+          UPDATE ShotMaster
+          SET StatusId = @CompletedStatusID
+          WHERE ShotId = @ShotID
+        `);
+        newShotStatusId = Number(completedStatusId);
+        shotStatusUpdated = true;
+      }
+    }
+
+    await transaction.commit();
+
+    return res.json({
+      success: true,
+      message: `Zero-Bid assignment for ${artistLabel} marked as Completed.`,
+      assignmentId,
+      taskId: Number(row.TaskID),
+      taskCode: row.TaskCode,
+      shotId: row.ShotID ? Number(row.ShotID) : null,
+      shotCode: row.ShotCode || null,
+      artistUserId: Number(row.ArtistUserID),
+      artistName: artistLabel,
+      previousAssignmentStatusId: Number(row.AssignmentStatusID),
+      assignmentStatusId: Number(completedStatusId),
+      taskStatusUpdated,
+      taskStatusId: newTaskStatusId,
+      shotStatusUpdated,
+      shotStatusId: newShotStatusId,
+      completedBy: Number(adminUserId)
+    });
+  } catch (err) {
+    if (transaction) {
+      try {
+        await transaction.rollback();
+      } catch (rollbackErr) {
+        console.error('[completeZeroBidAssignment] Rollback error:', rollbackErr);
+      }
+    }
+    console.error('[completeZeroBidAssignment] Error:', err);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to mark zero-Bid assignment as Completed.',
+      error: err.message
+    });
+  }
+}
+
 router.post('/', secured(assignTask));
 router.put('/:taskId/target', secured(adjustTarget));
 router.get('/eligible-artists', securedReadOnly(getEligibleArtists));
@@ -1310,5 +1560,8 @@ router.get('/history/:taskId', securedReadOnly(getAssignmentHistory));
 router.get('/workload/:artistId', securedReadOnly(getArtistWorkload));
 router.delete('/:assignmentId', secured(unassignTask));
 router.post('/:assignmentId/reassign', secured(reassignRemainingBid));
+router.post('/:assignmentId/complete-zero-bid', authMiddleware(['Super Admin'], completeZeroBidAssignment));
+
+router.completeZeroBidAssignment = completeZeroBidAssignment;
 
 module.exports = router;

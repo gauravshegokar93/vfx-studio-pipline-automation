@@ -55,10 +55,10 @@ function normalizeExportParams(reportType, format) {
  * Fetch complete unpaginated dataset from the exact Phase 2 reporting services
  * so exported totals and line items always match UI/API calculations 1:1.
  */
-async function fetchFullReportDataset(reportType, filters, scope) {
+async function fetchFullReportDataset(reportType, filters, scope, { pool = null } = {}) {
   switch (reportType) {
     case 'resource-utilization':
-      return getResourceUtilizationReport({ filters, scope, pagination: ALL_RECORDS_PAGINATION });
+      return getResourceUtilizationReport({ filters, scope, pagination: ALL_RECORDS_PAGINATION, pool });
     case 'artist-efficiency':
       return getArtistEfficiencyReport({ filters, scope, pagination: ALL_RECORDS_PAGINATION, includeMonthlyComparison: true });
     case 'shot-utilization':
@@ -76,142 +76,104 @@ async function fetchFullReportDataset(reportType, filters, scope) {
 
 function buildExportDescriptor(reportType, data) {
   if (reportType === 'resource-utilization') {
-    const columns = [
-      { key: 'departmentName', header: 'Department', type: 'text', pdfWeight: 1.2 },
-      { key: 'projectCode', header: 'Project Code', type: 'text', pdfWeight: 1.0 },
-      { key: 'projectName', header: 'Project / Show', type: 'text', pdfWeight: 1.5 },
-      { key: 'totalDailyAvailabilityBid', header: 'Dept Daily Availability', type: 'number', pdfWeight: 1.1 },
-      { key: 'assignedBid', header: 'Assigned Bid', type: 'number', pdfWeight: 1.0 },
-      { key: 'utilizedBid', header: 'Utilized Bid', type: 'number', pdfWeight: 1.0 },
-      { key: 'remainingBid', header: 'Remaining Bid', type: 'number', highlightNegative: true, pdfWeight: 1.0 },
-      { key: 'bidUtilizationPct', header: 'Bid Util %', type: 'pct', pdfWeight: 0.9 },
-      { key: 'capacityUtilizationPct', header: 'Capacity Util %', type: 'pct', pdfWeight: 0.9 },
-      { key: 'overUtilizationIndicator', header: 'Indicator', type: 'text', pdfWeight: 1.1 }
+    const templateCols = data.columns || [];
+    const colSpecs = [
+      { key: 'departmentName', header: 'Department', type: 'text', pdfWeight: 1.35, minWidth: 14 },
+      ...templateCols.map((c) => ({
+        key: c.key,
+        header: c.label,
+        type: 'daily',
+        pdfWeight: 1.0,
+        minWidth: Math.max(9, String(c.label || '').length + 2)
+      })),
+      { key: 'grandTotal', header: 'Grand Total', type: 'daily', pdfWeight: 1.15, minWidth: 13 }
     ];
 
-    // Excel & PDF grouped rows (projects + department subtotals)
-    const groupedRows = [];
-    for (const grp of data.departmentSubtotals || []) {
-      for (const p of grp.projects || []) {
-        groupedRows.push({ ...p, _rowKind: 'normal' });
+    const pivotRows = (data.rows || []).map((r) => {
+      const flat = {
+        departmentName: r.departmentName,
+        grandTotal: Number(r.grandTotal || 0),
+        _rowKind: 'normal'
+      };
+      for (const col of templateCols) {
+        flat[col.key] = Number(r.values?.[col.key] || 0);
       }
-      groupedRows.push({
-        departmentName: `${grp.departmentName} Subtotal`,
-        projectCode: '-',
-        projectName: `(${grp.eligibleArtistsCount} eligible artists)`,
-        totalDailyAvailabilityBid: grp.totalDailyAvailabilityBid,
-        assignedBid: grp.assignedBid,
-        utilizedBid: grp.utilizedBid,
-        remainingBid: grp.remainingBid,
-        bidUtilizationPct: grp.bidUtilizationPct,
-        capacityUtilizationPct: grp.capacityUtilizationPct,
-        overUtilizationIndicator: grp.isOverUtilized ? 'OVER_UTILIZED' : 'WITHIN_BID',
-        _rowKind: 'subtotal'
-      });
+      return flat;
+    });
+
+    const g = data.grandTotal || { values: {}, grandTotal: 0 };
+    const totalRow = {
+      departmentName: 'Grand Total',
+      grandTotal: Number(g.grandTotal || 0)
+    };
+    for (const col of templateCols) {
+      totalRow[col.key] = Number(g.values?.[col.key] || 0);
     }
 
-    const g = data.grandTotal || {};
-    const totalRow = {
-      departmentName: 'GRAND TOTAL',
-      projectCode: '-',
-      projectName: 'All Filtered Departments & Projects',
-      totalDailyAvailabilityBid: g.totalDailyAvailabilityBid,
-      assignedBid: g.assignedBid,
-      utilizedBid: g.utilizedBid,
-      remainingBid: g.remainingBid,
-      bidUtilizationPct: g.bidUtilizationPct,
-      capacityUtilizationPct: g.capacityUtilizationPct,
-      overUtilizationIndicator: g.isOverUtilized ? 'OVER_UTILIZED' : 'WITHIN_BID'
-    };
-
-    const deptColumns = [
-      { key: 'departmentName', header: 'Department', type: 'text' },
-      { key: 'eligibleArtistsCount', header: 'Artists', type: 'int' },
-      { key: 'approvedLeaveDays', header: 'Approved Leave Days', type: 'int' },
-      { key: 'totalDailyAvailabilityBid', header: 'Daily Availability Bid', type: 'number' },
-      { key: 'assignedBid', header: 'Assigned Bid', type: 'number' },
-      { key: 'utilizedBid', header: 'Utilized Bid', type: 'number' },
-      { key: 'remainingBid', header: 'Remaining Bid', type: 'number', highlightNegative: true },
-      { key: 'unusedCapacityBid', header: 'Unused Capacity Bid', type: 'number' },
-      { key: 'bidUtilizationPct', header: 'Bid Util %', type: 'pct' },
-      { key: 'capacityUtilizationPct', header: 'Capacity Util %', type: 'pct' }
-    ];
+    const unavailList = (data.unavailableCategories || []).map((u) => u.label).join(', ');
+    const unmappedList = (data.unmappedProjects || [])
+      .map((u) => `${u.projectCode}: ${u.dailySum}`)
+      .join(', ');
 
     const notes = [
-      `Non-Productive (Excluded from Utilized Bid): Approved Leave Days = ${g.nonProductive?.approvedLeaveDays ?? 0} | Break Hours = ${g.nonProductive?.breakHours ?? 0} | Idle Hours = ${g.nonProductive?.idleHours ?? 0} | Training: NOT_TRACKED`
+      'Sum of Daily: Project columns = Eligible Artist TimeLog Hours / 8.0; LEAD = Verified Team Lead TimeLog Hours / 8.0; LEAVE = Approved LeaveRequest Mon-Sat days.',
+      unavailList
+        ? `Categories without database source (shown as 0, never fabricated): ${unavailList}.`
+        : 'All columns backed by verified database sources.',
+      ...(unmappedList
+        ? [`Other DB projects outside the 12-column template: ${unmappedList}.`]
+        : [])
     ];
 
     return {
-      title: 'Overall Resource Utilization Report',
-      csv: { columns, rows: data.items || [], totalRow },
-      pdf: { columns, rows: groupedRows, totalRow, notes },
+      title: 'Overall Resource Utilization — Sum of Daily Pivot',
+      csv: { columns: colSpecs, rows: pivotRows, totalRow },
+      pdf: { columns: colSpecs, rows: pivotRows, totalRow, notes },
       excelSheets: [
-        { name: 'Resource Utilization', columns, rows: groupedRows, totalRow, notes },
-        { name: 'Department Summary', columns: deptColumns, rows: data.departmentSubtotals || [], totalRow: null, notes }
+        { name: 'Sum of Daily', columns: colSpecs, rows: pivotRows, totalRow, notes }
       ]
     };
   }
 
   if (reportType === 'artist-efficiency') {
+    const leaveColType = data.leaveTrackingAvailable === false ? 'text' : 'int';
     const columns = [
-      { key: 'artistName', header: 'Artist Name', type: 'text', pdfWeight: 1.5 },
-      { key: 'employeeCode', header: 'Emp Code', type: 'text', pdfWeight: 0.9 },
-      { key: 'departmentName', header: 'Department', type: 'text', pdfWeight: 0.9 },
-      { key: 'leadName', header: 'Lead', type: 'text', pdfWeight: 1.1 },
-      { key: 'workingDays', header: 'Work Days', type: 'int', pdfWeight: 0.7 },
-      { key: 'approvedLeaveDays', header: 'Leaves', type: 'int', pdfWeight: 0.6 },
-      { key: 'totalDailyAvailabilityBid', header: 'Availability Bid', type: 'number', pdfWeight: 0.9 },
-      { key: 'assignedBid', header: 'Assigned Bid', type: 'number', pdfWeight: 0.9 },
-      { key: 'utilizedBid', header: 'Utilized Bid', type: 'number', pdfWeight: 0.9 },
-      { key: 'remainingBid', header: 'Remaining Bid', type: 'number', highlightNegative: true, pdfWeight: 0.9 },
-      { key: 'earnedTargetBid', header: 'Earned Target', type: 'number', pdfWeight: 0.9 },
-      { key: 'completedWorkUtilizedBid', header: 'Comp Utilized', type: 'number', pdfWeight: 0.9 },
-      { key: 'capacityUtilizationPct', header: 'Capacity %', type: 'pct', pdfWeight: 0.8 },
-      { key: 'efficiencyPct', header: 'Efficiency %', type: 'pct', pdfWeight: 0.8 }
+      { key: 'artistName', header: 'Artist Name', type: 'text', pdfWeight: 1.8 },
+      { key: 'sumOfDaily', header: 'Sum of Daily', type: 'daily', pdfWeight: 0.9 },
+      { key: 'assignedBid', header: 'Sum of Assigned Bid', type: 'number', pdfWeight: 1.0 },
+      { key: 'utilizedBid', header: 'Sum of Utilized Bid', type: 'number', pdfWeight: 1.0 },
+      { key: 'remainingBid', header: 'Sum of Remain Bid', type: 'number', highlightNegative: true, pdfWeight: 1.0 },
+      { key: 'leavesDisplay', header: 'Leaves', type: leaveColType, pdfWeight: 0.7 },
+      { key: 'efficiencyPct', header: 'Efficiency', type: 'pct', pdfWeight: 0.9 }
     ];
+
+    const exportRows = (data.items || []).map((r) => ({
+      ...r,
+      sumOfDaily: r.sumOfDaily ?? r.totalDailyAvailabilityBid ?? 0,
+      leavesDisplay: r.approvedLeaveDays === null || r.approvedLeaveDays === undefined ? 'N/A' : Number(r.approvedLeaveDays)
+    }));
 
     const g = data.grandTotal || {};
     const totalRow = {
-      artistName: 'GRAND TOTAL',
-      employeeCode: '-',
-      departmentName: `${g.artistCount ?? 0} Artists`,
-      leadName: '-',
-      workingDays: g.workingDays,
-      approvedLeaveDays: g.approvedLeaveDays,
-      totalDailyAvailabilityBid: g.totalDailyAvailabilityBid,
-      assignedBid: g.assignedBid,
-      utilizedBid: g.utilizedBid,
-      remainingBid: g.remainingBid,
-      earnedTargetBid: g.earnedTargetBid,
-      completedWorkUtilizedBid: g.completedWorkUtilizedBid,
-      capacityUtilizationPct: g.capacityUtilizationPct,
+      artistName: 'Grand Total',
+      sumOfDaily: g.sumOfDaily ?? g.totalDailyAvailabilityBid ?? 0,
+      assignedBid: g.assignedBid ?? 0,
+      utilizedBid: g.utilizedBid ?? 0,
+      remainingBid: g.remainingBid ?? 0,
+      leavesDisplay: g.approvedLeaveDays === null || g.approvedLeaveDays === undefined ? 'N/A' : Number(g.approvedLeaveDays),
       efficiencyPct: g.efficiencyPct
     };
 
-    const deptColumns = [
-      { key: 'departmentName', header: 'Department', type: 'text' },
-      { key: 'artistCount', header: 'Artists', type: 'int' },
-      { key: 'workingDays', header: 'Working Days', type: 'int' },
-      { key: 'approvedLeaveDays', header: 'Approved Leaves', type: 'int' },
-      { key: 'totalDailyAvailabilityBid', header: 'Daily Availability Bid', type: 'number' },
-      { key: 'assignedBid', header: 'Assigned Bid', type: 'number' },
-      { key: 'utilizedBid', header: 'Utilized Bid', type: 'number' },
-      { key: 'remainingBid', header: 'Remaining Bid', type: 'number', highlightNegative: true },
-      { key: 'capacityUtilizationPct', header: 'Capacity Util %', type: 'pct' },
-      { key: 'efficiencyPct', header: 'Efficiency %', type: 'pct' }
-    ];
-
     const notes = [
-      `Break/Idle Excluded: Break = ${g.breakHours ?? 0}h, Idle = ${g.idleHours ?? 0}h | Over-Utilized Artists = ${g.overUtilizedArtistsCount ?? 0} | Training = NOT_TRACKED`
+      'Sum of Daily = Working Days (Mon-Sat, excl. Sunday) - Approved Leave Days (Mon-Sat) | Sum of Remain Bid = Assigned Bid - Utilized Bid | Efficiency = (Utilized Bid / Assigned Bid) x 100 | Leaves: Approved Mon-Sat days only.'
     ];
 
     return {
-      title: 'Artist Monthly Efficiency Report',
-      csv: { columns, rows: data.items || [], totalRow },
-      pdf: { columns, rows: data.items || [], totalRow, notes },
+      title: 'Artist Efficiency Report',
+      csv: { columns, rows: exportRows, totalRow },
+      pdf: { columns, rows: exportRows, totalRow, notes },
       excelSheets: [
-        { name: 'Artist Efficiency', columns, rows: data.items || [], totalRow, notes },
-        { name: 'Department Summaries', columns: deptColumns, rows: data.departmentSummaries || [], totalRow: null, notes }
+        { name: 'Artist Efficiency', columns, rows: exportRows, totalRow, notes }
       ]
     };
   }
@@ -519,9 +481,9 @@ function buildExportDescriptor(reportType, data) {
 /**
  * Stream exported report (xlsx, csv, pdf) to an Express HTTP response or file Writable stream.
  */
-async function exportResourceReportToStream({ reportType, format, filters, scope, outputStream, expressRes = null, inlineDisposition = false }) {
+async function exportResourceReportToStream({ reportType, format, filters, scope, outputStream, expressRes = null, inlineDisposition = false, pool = null }) {
   const { reportType: cleanType, format: cleanFormat } = normalizeExportParams(reportType, format);
-  const data = await fetchFullReportDataset(cleanType, filters, scope);
+  const data = await fetchFullReportDataset(cleanType, filters, scope, { pool });
   const descriptor = buildExportDescriptor(cleanType, data);
   const filename = buildSafeFilename(cleanType, cleanFormat);
 

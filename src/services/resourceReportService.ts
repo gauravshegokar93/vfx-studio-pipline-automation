@@ -8,19 +8,16 @@ import type {
   ResourceUtilizationResponse,
   ArtistEfficiencyResponse,
   ShotUtilizationResponse,
-  DateUtilizationResponse,
   ShowUtilizationResponse,
   BatchUtilizationResponse,
   AnyResourceReportResponse,
 } from '@/types/resourceReports';
 
-export function getDefaultFilters(reportType?: ResourceReportType): ResourceReportFilterState {
-  const now = new Date();
-  const isMonthlyDefault = reportType === 'artist-efficiency' || reportType === 'date-utilization';
+export function getDefaultFilters(_reportType?: ResourceReportType): ResourceReportFilterState {
   return {
-    dateRange: reportType === 'artist-efficiency' ? 'month' : reportType === 'date-utilization' ? 'this_month' : 'all',
-    month: isMonthlyDefault ? String(now.getMonth() + 1) : 'all',
-    year: isMonthlyDefault ? String(now.getFullYear()) : 'all',
+    dateRange: 'all',
+    month: 'all',
+    year: 'all',
     startDate: '',
     endDate: '',
     availabilityMode: 'mtd',
@@ -84,10 +81,6 @@ export function buildReportQueryParams(
   params.availabilityMode = filters.availabilityMode || 'mtd';
   if (filters.asOfDate) params.asOfDate = filters.asOfDate;
   if (filters.includeLeads) params.includeLeads = true;
-
-  if (reportType === 'date-utilization') {
-    params.periodType = filters.periodType || 'daily';
-  }
 
   if (options?.page) params.page = options.page;
   if (options?.pageSize) params.pageSize = options.pageSize;
@@ -158,11 +151,6 @@ export const resourceReportService = {
     filters: ResourceReportFilterState,
     options?: { page?: number; pageSize?: number; filterOptions?: ResourceReportFilterOptions | null; signal?: AbortSignal }
   ) => resourceReportService.fetchReport<ShotUtilizationResponse>('shot-utilization', filters, options),
-
-  getDateUtilization: (
-    filters: ResourceReportFilterState,
-    options?: { page?: number; pageSize?: number; filterOptions?: ResourceReportFilterOptions | null; signal?: AbortSignal }
-  ) => resourceReportService.fetchReport<DateUtilizationResponse>('date-utilization', filters, options),
 
   getShowUtilization: (
     filters: ResourceReportFilterState,

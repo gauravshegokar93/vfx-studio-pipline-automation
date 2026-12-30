@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { DashboardLayout } from '@/components/layout/DashboardLayout';
@@ -19,11 +19,16 @@ import {
   Search,
   Filter,
   ExternalLink,
-  Clock
+  Clock,
+  MoreVertical,
+  Trash2,
+  ShieldAlert
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { formatComplexity, getComplexityBadgeClass } from '@/lib/complexity';
 import { searchArtists } from '@/lib/artist-search';
 import { departmentTaskHref, getDepartmentStage } from '@/lib/task-navigation';
+import { usePersistentPageState, useDebouncedValue, useScrollRestoration } from '@/hooks/usePersistentPageState';
 import {
   Dialog,
   DialogContent,
@@ -34,9 +39,19 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { Textarea } from '@/components/ui/textarea';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger
+} from '@/components/ui/dropdown-menu';
 import { toast } from '@/hooks/use-toast';
+import { useAuth } from '@/context/AuthContext';
 import { CreateTaskDialog } from '@/components/tasks/create-task-dialog';
-import { taskService, TaskItem, UserItem } from '@/services/taskService';
+import { TaskKbHistoryDialog } from '@/components/tasks/TaskKbHistoryDialog';
+import { getWorkflowStateMeta } from '@/lib/workflow-status';
+import { taskService, TaskItem, UserItem, DepartmentQueueReelOption, DepartmentQueueBatchOption, TaskDeletePreview } from '@/services/taskService';
 import { dashboardService } from '@/services/dashboardService';
 
 // Current assignments must come from active rows, not the historical audit trail.
@@ -48,7 +63,7 @@ const getCurrentAssignments = (task: TaskItem): any[] => {
   return [];
 };
 
-const ArtistCell = ({ task, parsedAssignments, handleOpenReassignModal, handleOpenUnassignModal, handleOpenAssignModal, tgtBid }: any) => {
+const ArtistCell = ({ task, parsedAssignments, handleOpenReassignModal, handleOpenUnassignModal, handleOpenAssignModal, handleOpenZeroBidCompleteModal, handleOpenUnassignedCompleteModal, isSuperAdmin, tgtBid }: any) => {
   const [expanded, setExpanded] = useState(false);
 
   const formattedBid = (val?: number) => {
@@ -56,14 +71,24 @@ const ArtistCell = ({ task, parsedAssignments, handleOpenReassignModal, handleOp
     return val.toFixed(2);
   };
 
+  const isZeroBidPending = (a: any) =>
+    isSuperAdmin &&
+    Boolean(a?.assignmentId) &&
+    Number(a?.targetHours ?? 0) === 0 &&
+    Number(a?.statusId) !== 4 &&
+    String(a?.status || '').trim().toLowerCase() !== 'completed';
+
   if (parsedAssignments.length === 0) {
     if (task.assignedArtist) {
       const singleAssign = {
         assignmentId: task.assignmentId || task.anyAssignmentId,
         artistName: task.assignedArtist,
         userId: task.assignedArtistId,
-        targetHours: task.targetHours || (tgtBid * 8)
+        targetHours: task.targetHours ?? (tgtBid * 8),
+        statusId: task.statusId,
+        status: task.status
       };
+      const isSingleZeroBidEligible = isZeroBidPending(singleAssign);
       return (
         <div className="flex flex-col gap-1.5 bg-sidebar-accent/20 p-2 rounded-lg border border-sidebar-border/50">
           <div className="flex items-center justify-between">
@@ -77,6 +102,16 @@ const ArtistCell = ({ task, parsedAssignments, handleOpenReassignModal, handleOp
           </div>
           {singleAssign.assignmentId && (
             <div className="flex items-center justify-end gap-1 mt-1 pt-1 border-t border-sidebar-border/30">
+              {isSingleZeroBidEligible && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-5 px-1.5 text-[9px] uppercase tracking-wider text-emerald-400 border-emerald-500/30 hover:bg-emerald-500/15 hover:text-emerald-300"
+                  onClick={(e) => handleOpenZeroBidCompleteModal(e, singleAssign, task)}
+                >
+                  <CheckCircle className="w-2.5 h-2.5 mr-1" /> Mark as Complete
+                </Button>
+              )}
               <Button
                 size="sm"
                 variant="outline"
@@ -98,34 +133,59 @@ const ArtistCell = ({ task, parsedAssignments, handleOpenReassignModal, handleOp
         </div>
       );
     }
+    const isTaskCompleted =
+      Number(task.statusId) === 4 ||
+      String(task.status || '').trim().toLowerCase() === 'completed';
     return (
       <div className="flex flex-col items-center justify-center p-3 border border-dashed border-sidebar-border rounded-md bg-sidebar-accent/5">
-        <span className="text-muted-foreground uppercase text-[10px] font-bold mb-1 tracking-widest">Unassigned</span>
+        <span className="text-muted-foreground uppercase text-[10px] font-bold mb-1 tracking-widest">
+          {isTaskCompleted ? 'Unassigned · Completed' : 'Unassigned'}
+        </span>
         <div className="flex items-center gap-3 text-[10px] font-mono mb-2">
           <div className="flex flex-col items-center">
             <span className="text-muted-foreground text-[8px] uppercase">Estimate</span>
-            <span className="text-white font-bold">{formattedBid(task.estimatedBid || task.estimatedHours / 8)}</span>
+            <span className="text-white font-bold">{formattedBid(task.estimatedBid ?? (task.estimatedHours ? task.estimatedHours / 8 : 0))}</span>
           </div>
           <div className="flex flex-col items-center">
             <span className="text-muted-foreground text-[8px] uppercase">Remain</span>
             <span className="text-crimson font-bold">{formattedBid(task.remainingBid)}</span>
           </div>
         </div>
-        <Button
-          size="sm"
-          variant="outline"
-          className="h-6 px-3 text-[10px] uppercase tracking-wider text-white border-sidebar-border hover:bg-crimson hover:border-crimson"
-          onClick={(e) => handleOpenAssignModal(e, task)}
-        >
-          Assign Artist
-        </Button>
+        {!isTaskCompleted && (
+          <div className="flex flex-wrap items-center justify-center gap-1.5">
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-6 px-3 text-[10px] uppercase tracking-wider text-white border-sidebar-border hover:bg-crimson hover:border-crimson"
+              onClick={(e) => handleOpenAssignModal(e, task)}
+            >
+              Assign Artist
+            </Button>
+            {isSuperAdmin && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-6 px-2.5 text-[10px] uppercase tracking-wider text-emerald-400 border-emerald-500/30 hover:bg-emerald-500/15 hover:text-emerald-300"
+                onClick={(e) => handleOpenUnassignedCompleteModal(e, task)}
+              >
+                <CheckCircle className="w-2.5 h-2.5 mr-1" /> Mark as Complete
+              </Button>
+            )}
+          </div>
+        )}
       </div>
     );
   }
 
   const sortedArtists = searchArtists(parsedAssignments);
-  const visibleArtists = expanded ? sortedArtists : sortedArtists.slice(0, 3);
-  const hiddenCount = parsedAssignments.length - 3;
+  const prioritizedArtists = isSuperAdmin
+    ? [
+        ...sortedArtists.filter(isZeroBidPending),
+        ...sortedArtists.filter(a => !isZeroBidPending(a))
+      ]
+    : sortedArtists;
+  const visibleArtists = expanded ? prioritizedArtists : prioritizedArtists.slice(0, 3);
+  const hiddenCount = Math.max(0, prioritizedArtists.length - 3);
 
   return (
     <div className="flex flex-col gap-1.5 min-w-[280px]">
@@ -153,15 +213,23 @@ const ArtistCell = ({ task, parsedAssignments, handleOpenReassignModal, handleOp
                   "uppercase text-[8px] font-bold px-1.5 py-0 h-4 border-sidebar-border/50",
                   a.status === 'Completed' ? "bg-emerald-500/10 text-emerald-400" :
                   a.status === 'Review' ? "bg-amber-500/10 text-amber-400" :
+                  (a.statusId === 2 || a.status === 'In Progress') && a.hasActiveSession ? "bg-blue-500/15 text-blue-300 border-blue-500/40" :
+                  (a.statusId === 2 || a.status === 'In Progress') && a.isPaused ? "bg-sky-500/15 text-sky-300 border-sky-500/30" :
                   a.status === 'In Progress' ? "bg-blue-500/10 text-blue-400" :
                   a.status === 'Rework' ? "bg-purple-500/10 text-purple-400" :
                   "bg-sidebar-accent text-muted-foreground"
                 )}>
-                  {a.status || 'Assigned'}
+                  {(a.statusId === 2 || a.status === 'In Progress') && a.hasActiveSession
+                    ? 'Active'
+                    : (a.statusId === 2 || a.status === 'In Progress') && a.isPaused
+                      ? 'Paused'
+                      : (a.statusId === 3 || a.status === 'Review')
+                        ? 'Pending Review'
+                        : (a.status || 'Assigned')}
                 </Badge>
               </div>
 
-              <div className="flex items-end justify-between pl-5">
+              <div className="flex flex-wrap items-end justify-between gap-2 pl-5">
                 <div className="flex items-center gap-3 text-[10px] font-mono">
                   <div className="flex flex-col">
                     <span className="text-muted-foreground text-[8px] uppercase">Assigned</span>
@@ -178,6 +246,16 @@ const ArtistCell = ({ task, parsedAssignments, handleOpenReassignModal, handleOp
                 </div>
 
                 <div className="flex items-center gap-1 shrink-0">
+                  {isZeroBidPending(a) && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-5 px-1.5 text-[9px] uppercase tracking-wider text-emerald-400 border-emerald-500/30 hover:bg-emerald-500/15 hover:text-emerald-300"
+                      onClick={(e) => handleOpenZeroBidCompleteModal(e, a, task)}
+                    >
+                      <CheckCircle className="w-2.5 h-2.5 mr-1" /> Mark as Complete
+                    </Button>
+                  )}
                   {rBid > 0 && (
                     <Button
                       size="sm"
@@ -228,20 +306,60 @@ const ArtistCell = ({ task, parsedAssignments, handleOpenReassignModal, handleOp
 
 export default function DepartmentQueuePage() {
   const router = useRouter();
+  const { role: authRole, user: authUser } = useAuth();
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [users, setUsers] = useState<UserItem[]>([]);
   const [activeArtists, setActiveArtists] = useState<any[]>([]);
   const [loadingArtists, setLoadingArtists] = useState(false);
   const [projects, setProjects] = useState<{ id: string; projectCode: string; projectName: string }[]>([]);
+  const [reels, setReels] = useState<DepartmentQueueReelOption[]>([]);
+  const [batches, setBatches] = useState<DepartmentQueueBatchOption[]>([]);
   const [loading, setLoading] = useState(true);
+  const [queueError, setQueueError] = useState<string | null>(null);
+  const [kbHistoryTaskId, setKbHistoryTaskId] = useState<number | null>(null);
+  const [kbHistoryOpen, setKbHistoryOpen] = useState<boolean>(false);
 
-  // Operational Filters
-  const [selectedStage, setSelectedStage] = useState<string>('all');
-  const [selectedProjectId, setSelectedProjectId] = useState<string>('all');
-  const [selectedStatusId, setSelectedStatusId] = useState<string>('all');
-  const [searchQuery, setSearchQuery] = useState<string>('');
+  // Operational Filters (persisted per tab & synced to URL)
+  const {
+    state: filterState,
+    updateFields: updateFilterState,
+    resetState: resetFilterState,
+    hydrated,
+  } = usePersistentPageState({
+    pageKey: '/department-queue',
+    urlKeys: ['stage', 'projectId', 'reelId', 'batch', 'statusId'],
+    defaults: {
+      stage: 'all',
+      projectId: 'all',
+      reelId: 'all',
+      batch: 'all',
+      statusId: 'all',
+      searchQuery: '',
+      artistSearch: '',
+    },
+  });
 
-  const [artistSearch, setArtistSearch] = useState('');
+  const selectedStage = filterState.stage;
+  const selectedProjectId = filterState.projectId;
+  const selectedReelId = filterState.reelId;
+  const selectedBatch = filterState.batch;
+  const selectedStatusId = filterState.statusId;
+  const searchQuery = filterState.searchQuery;
+  const artistSearch = filterState.artistSearch;
+  const debouncedSearchQuery = useDebouncedValue(searchQuery, 250);
+
+  const setSelectedStage = (val: string) => updateFilterState({ stage: val });
+  const setSelectedProjectId = (val: string) => updateFilterState({ projectId: val });
+  const setSelectedReelId = (val: string) => updateFilterState({ reelId: val });
+  const setSelectedBatch = (val: string) => updateFilterState({ batch: val });
+  const setSelectedStatusId = (val: string) => updateFilterState({ statusId: val });
+  const setSearchQuery = (val: string) => updateFilterState({ searchQuery: val });
+  const setArtistSearch = (val: string) => updateFilterState({ artistSearch: val });
+
+  const loadSeqRef = useRef<number>(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const tableContainerRef = useRef<HTMLDivElement | null>(null);
+
   const [assignmentArtistSearch, setAssignmentArtistSearch] = useState('');
   const [reassignArtistSearch, setReassignArtistSearch] = useState('');
   const visibleTasks = tasks.filter(task => {
@@ -302,10 +420,29 @@ export default function DepartmentQueuePage() {
   const [newUserId, setNewUserId] = useState<string>('');
   const [reassigning, setReassigning] = useState(false);
 
+  // Zero-Bid Completion Modal (Super Admin ONLY)
+  const [zeroBidCompleteModalOpen, setZeroBidCompleteModalOpen] = useState(false);
+  const [zeroBidRemarks, setZeroBidRemarks] = useState<string>('');
+  const [completingZeroBid, setCompletingZeroBid] = useState(false);
+
+  // Unassigned Task Completion Modal (Super Admin ONLY)
+  const [unassignedCompleteModalOpen, setUnassignedCompleteModalOpen] = useState(false);
+  const [unassignedRemarks, setUnassignedRemarks] = useState<string>('');
+  const [completingUnassigned, setCompletingUnassigned] = useState(false);
+
+  // Task Soft-Delete Modal (Admin / Super Admin ONLY)
+  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [deletePreviewLoading, setDeletePreviewLoading] = useState(false);
+  const [deletePreview, setDeletePreview] = useState<TaskDeletePreview | null>(null);
+  const [deleteReason, setDeleteReason] = useState('');
+  const [deletingTask, setDeletingTask] = useState(false);
+
   const [currentUser, setCurrentUser] = useState<any>(null);
+  const resolvedRole = (authRole || (authUser as any)?.roleName || (authUser as any)?.role || currentUser?.roleName || currentUser?.role || '').trim();
+  const isSuperAdmin = resolvedRole.toLowerCase() === 'super admin';
+  const isAdmin = isSuperAdmin || resolvedRole.toLowerCase() === 'admin';
   useEffect(() => {
     try {
-      setSelectedStage(getDepartmentStage(new URLSearchParams(window.location.search).get('stage')));
       const u = localStorage.getItem('user');
       if (u) {
         const userObj = JSON.parse(u);
@@ -323,34 +460,71 @@ export default function DepartmentQueuePage() {
   }, []);
 
   const loadData = useCallback(async () => {
+    if (!hydrated) return;
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    const ctrl = new AbortController();
+    abortControllerRef.current = ctrl;
+    const seq = ++loadSeqRef.current;
+
     setLoading(true);
+    setQueueError(null);
     try {
-      const [queueData, usersData, dashData] = await Promise.all([
-        taskService.getDepartmentQueue(selectedStage, {
-          projectId: selectedProjectId !== 'all' ? selectedProjectId : undefined,
-          statusId: selectedStatusId !== 'all' ? selectedStatusId : undefined,
-          search: searchQuery.trim() ? searchQuery.trim() : undefined
-        }),
+      const [queueResult, usersData, dashData] = await Promise.all([
+        taskService.getDepartmentQueueWithOptions(
+          selectedStage,
+          {
+            projectId: selectedProjectId !== 'all' ? selectedProjectId : undefined,
+            reelId: selectedProjectId !== 'all' && selectedReelId !== 'all' ? selectedReelId : undefined,
+            batch: selectedProjectId !== 'all' && selectedBatch !== 'all' ? selectedBatch : undefined,
+            statusId: selectedStatusId !== 'all' ? selectedStatusId : undefined,
+            search: debouncedSearchQuery.trim() ? debouncedSearchQuery.trim() : undefined
+          },
+          ctrl.signal
+        ),
         taskService.getUsers(),
         dashboardService.getExecutiveDashboard()
       ]);
-      setTasks(queueData);
+      if (seq !== loadSeqRef.current) return;
+
+      setTasks(queueResult.items);
+      setReels(queueResult.filterOptions?.reels || []);
+      setBatches(queueResult.filterOptions?.batches || []);
       setUsers(usersData);
       if (dashData?.projectsList) {
         setProjects(dashData.projectsList);
       }
-      return queueData;
-    } catch (err) {
+      return queueResult.items;
+    } catch (err: any) {
+      if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') return;
+      if (seq !== loadSeqRef.current) return;
       console.error('[DepartmentQueuePage] Load error:', err);
-      toast({ title: 'Error', description: 'Failed to load department tasks or users.', variant: 'destructive' });
+      const errMsg = err?.response?.data?.message || err?.message || 'Failed to load department tasks or users.';
+      setQueueError(errMsg);
+      toast({ title: 'Error', description: errMsg, variant: 'destructive' });
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [selectedStage, selectedProjectId, selectedStatusId, searchQuery]);
+  }, [hydrated, selectedStage, selectedProjectId, selectedReelId, selectedBatch, selectedStatusId, debouncedSearchQuery]);
 
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  useScrollRestoration({
+    pageKey: '/department-queue',
+    isReady: hydrated && !loading,
+    tableRef: tableContainerRef,
+  });
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
 
   const handleOpenAssignModal = async (e: React.MouseEvent, task: TaskItem) => {
     e.stopPropagation();
@@ -595,6 +769,123 @@ export default function DepartmentQueuePage() {
     }
   };
 
+  const handleOpenZeroBidCompleteModal = (e: React.MouseEvent, assignment: any, task: TaskItem) => {
+    e.stopPropagation();
+    if (!isSuperAdmin) return;
+    setSelectedTask(task);
+    setSelectedAssignment(assignment);
+    setZeroBidRemarks('');
+    setZeroBidCompleteModalOpen(true);
+  };
+
+  const handleExecuteZeroBidComplete = async () => {
+    if (!isSuperAdmin || !selectedAssignment?.assignmentId) return;
+    setCompletingZeroBid(true);
+    try {
+      const rawTaskId = selectedTask?.taskId ?? selectedTask?.id;
+      const result = await taskService.completeZeroBidAssignment(selectedAssignment.assignmentId, {
+        taskId: rawTaskId !== undefined && rawTaskId !== null ? Number(rawTaskId) : undefined,
+        remarks: zeroBidRemarks.trim() || undefined
+      });
+      toast({
+        title: 'Assignment Marked Completed',
+        description: result?.message || `${selectedAssignment.artistName}'s zero-Bid assignment has been marked Completed.`
+      });
+      setZeroBidCompleteModalOpen(false);
+      await loadData();
+      router.refresh();
+    } catch (err: any) {
+      toast({ title: 'Completion Failed', description: err.message, variant: 'destructive' });
+    } finally {
+      setCompletingZeroBid(false);
+    }
+  };
+
+  const handleOpenUnassignedCompleteModal = (e: React.MouseEvent, task: TaskItem) => {
+    e.stopPropagation();
+    if (!isSuperAdmin) return;
+    setSelectedTask(task);
+    setUnassignedRemarks('');
+    setUnassignedCompleteModalOpen(true);
+  };
+
+  const handleExecuteUnassignedComplete = async () => {
+    if (!isSuperAdmin || !selectedTask) return;
+    const rawTaskId = selectedTask.taskId ?? selectedTask.id;
+    const parsedTaskId = rawTaskId !== undefined && rawTaskId !== null ? Number(rawTaskId) : NaN;
+    if (!parsedTaskId || isNaN(parsedTaskId)) return;
+
+    setCompletingUnassigned(true);
+    try {
+      const result = await taskService.completeUnassignedTask(parsedTaskId, {
+        remarks: unassignedRemarks.trim() || undefined
+      });
+      toast({
+        title: 'Unassigned Task Completed',
+        description: result?.message || `${selectedTask.taskCode} has been marked Completed.`
+      });
+      setUnassignedCompleteModalOpen(false);
+      await loadData();
+      router.refresh();
+    } catch (err: any) {
+      toast({ title: 'Completion Failed', description: err.message, variant: 'destructive' });
+    } finally {
+      setCompletingUnassigned(false);
+    }
+  };
+
+  const handleOpenDeleteModal = async (e: React.MouseEvent, task: TaskItem) => {
+    e.stopPropagation();
+    if (!isAdmin) return;
+    const rawTaskId = task.taskId ?? task.id;
+    const parsedTaskId = rawTaskId !== undefined && rawTaskId !== null ? Number(rawTaskId) : NaN;
+    if (!parsedTaskId || isNaN(parsedTaskId)) return;
+
+    setSelectedTask(task);
+    setDeleteReason('');
+    setDeletePreview(null);
+    setDeleteModalOpen(true);
+    setDeletePreviewLoading(true);
+    try {
+      const preview = await taskService.getTaskDeletePreview(parsedTaskId);
+      setDeletePreview(preview);
+    } catch (err: any) {
+      toast({ title: 'Dependency Check Failed', description: err.message, variant: 'destructive' });
+      setDeleteModalOpen(false);
+    } finally {
+      setDeletePreviewLoading(false);
+    }
+  };
+
+  const handleExecuteDeleteTask = async () => {
+    if (!isAdmin || !deletePreview || !deletePreview.canDelete) return;
+    const cleanReason = deleteReason.trim();
+    if (!cleanReason) {
+      toast({ title: 'Reason Required', description: 'Please enter a deletion reason before proceeding.', variant: 'destructive' });
+      return;
+    }
+    setDeletingTask(true);
+    try {
+      const res = await taskService.deleteTask(deletePreview.taskId, cleanReason);
+      toast({
+        title: 'Task Deleted',
+        description: res?.message || `${deletePreview.taskCode} has been safely soft-deleted.`
+      });
+      setDeleteModalOpen(false);
+      setDeleteReason('');
+      await loadData();
+      router.refresh();
+    } catch (err: any) {
+      toast({ title: 'Deletion Blocked', description: err.message, variant: 'destructive' });
+      try {
+        const refreshed = await taskService.getTaskDeletePreview(deletePreview.taskId);
+        setDeletePreview(refreshed);
+      } catch {}
+    } finally {
+      setDeletingTask(false);
+    }
+  };
+
   const formattedBid = (val?: number) => {
     if (val === undefined || val === null) return '0.00 Bid';
     return `${val.toFixed(2)} Bid`;
@@ -668,13 +959,54 @@ export default function DepartmentQueuePage() {
             <div className="flex items-center gap-2">
               <span className="text-xs text-muted-foreground uppercase font-bold">Project:</span>
               <select
+                aria-label="Filter by Project"
                 value={selectedProjectId}
-                onChange={(e) => setSelectedProjectId(e.target.value)}
+                onChange={(e) => {
+                  updateFilterState({ projectId: e.target.value, reelId: 'all', batch: 'all' });
+                  setReels([]);
+                  setBatches([]);
+                }}
                 className="bg-sidebar border border-sidebar-border rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:ring-1 focus:ring-crimson"
               >
                 <option value="all">All Projects</option>
                 {projects.map((p, idx) => (
                   <option key={p.id || `proj-${idx}`} value={p.id}>{p.projectName} ({p.projectCode})</option>
+                ))}
+              </select>
+            </div>
+
+            {/* Reel Filter */}
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-muted-foreground uppercase font-bold">Reel:</span>
+              <select
+                aria-label="Filter by Reel"
+                value={selectedReelId}
+                onChange={(e) => setSelectedReelId(e.target.value)}
+                disabled={selectedProjectId === 'all'}
+                title={selectedProjectId === 'all' ? 'Select a Project first to filter by Reel' : 'Filter by Reel'}
+                className="bg-sidebar border border-sidebar-border rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:ring-1 focus:ring-crimson disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                <option value="all">All Reels</option>
+                {reels.map((r) => (
+                  <option key={r.id} value={String(r.id)}>{r.reelName}</option>
+                ))}
+              </select>
+            </div>
+
+            {/* Batch Filter */}
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-muted-foreground uppercase font-bold">Batch:</span>
+              <select
+                aria-label="Filter by Batch"
+                value={selectedBatch}
+                onChange={(e) => setSelectedBatch(e.target.value)}
+                disabled={selectedProjectId === 'all'}
+                title={selectedProjectId === 'all' ? 'Select a Project first to filter by Batch' : 'Filter by Batch'}
+                className="bg-sidebar border border-sidebar-border rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:ring-1 focus:ring-crimson disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                <option value="all">All Batches</option>
+                {batches.map((b) => (
+                  <option key={b.value} value={b.value}>{b.label}</option>
                 ))}
               </select>
             </div>
@@ -718,7 +1050,28 @@ export default function DepartmentQueuePage() {
               onChange={(e) => setArtistSearch(e.target.value)}
             />
           </div>
+          {(selectedProjectId !== 'all' || selectedReelId !== 'all' || selectedBatch !== 'all' || selectedStatusId !== 'all' || searchQuery || artistSearch) && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => resetFilterState({ stage: selectedStage })}
+              data-testid="dept-queue-clear-filters"
+              className="h-9 text-xs border-sidebar-border"
+            >
+              Clear Filters
+            </Button>
+          )}
         </div>
+
+        {queueError && (
+          <div className="flex items-center justify-between rounded-lg border border-red-700/60 bg-red-950/40 px-4 py-3 text-xs text-red-200">
+            <span>{queueError}</span>
+            <Button size="sm" variant="outline" className="h-7 text-xs border-red-700/60" onClick={loadData}>
+              Retry
+            </Button>
+          </div>
+        )}
 
         {/* Real Department Production Queue Table */}
         <Card className="bg-card border-none shadow-2xl overflow-hidden">
@@ -727,27 +1080,33 @@ export default function DepartmentQueuePage() {
               <LayoutList className="text-crimson w-5 h-5" /> Production Tasks ({visibleTasks.length})
             </CardTitle>
             <div className="text-xs text-muted-foreground">
-              Click any row to open full Task Detail workbench.
+              Task &amp; Action pinned &bull; Click any row for Task Detail workbench
             </div>
           </CardHeader>
-          <div className="overflow-x-auto">
-            <Table>
-              <TableHeader className="bg-sidebar-accent/50">
-                <TableRow className="border-sidebar-border h-12 text-[11px] uppercase font-bold text-muted-foreground">
-                  <TableHead className="pl-6">Task Code / Shot</TableHead>
-                  <TableHead>Project / Reel</TableHead>
-                  <TableHead>Stage</TableHead>
-                  <TableHead>Artist</TableHead>
-                  <TableHead>Status</TableHead>
-                  <TableHead>Original Bid</TableHead>
-                  <TableHead>Assigned Bid</TableHead>
-                  <TableHead>Utilized Bid</TableHead>
-                  <TableHead>Remaining Bid</TableHead>
-                  <TableHead>Due Date</TableHead>
-                  <TableHead className="pr-6 text-right">Assign Action</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
+          <Table
+            containerRef={tableContainerRef}
+            dataTableScrollId="department-queue-table"
+            containerClassName="max-h-[65vh]"
+          >
+            <TableHeader sticky className="bg-[#1b1e25] border-b border-sidebar-border">
+              <TableRow className="border-sidebar-border h-11 text-[11px] uppercase font-bold text-muted-foreground hover:bg-transparent">
+                <TableHead className="pl-6 sticky left-0 z-30 bg-[#1b1e25] min-w-[210px] border-r border-[#262932] shadow-[4px_0_8px_rgba(0,0,0,0.35)] whitespace-nowrap">Task Code / Shot</TableHead>
+                <TableHead className="whitespace-nowrap">Project / Reel</TableHead>
+                <TableHead className="whitespace-nowrap">Stage</TableHead>
+                <TableHead className="whitespace-nowrap">Complexity</TableHead>
+                <TableHead className="whitespace-nowrap">Artist</TableHead>
+                <TableHead className="whitespace-nowrap">Status</TableHead>
+                <TableHead className="whitespace-nowrap">Internal KB Count</TableHead>
+                <TableHead className="whitespace-nowrap">Client KB Count</TableHead>
+                <TableHead className="whitespace-nowrap">Original Bid</TableHead>
+                <TableHead className="whitespace-nowrap">Assigned Bid</TableHead>
+                <TableHead className="whitespace-nowrap">Utilized Bid</TableHead>
+                <TableHead className="whitespace-nowrap">Remaining Bid</TableHead>
+                <TableHead className="whitespace-nowrap">Due Date</TableHead>
+                <TableHead className="pr-6 pl-3 text-right sticky right-0 z-30 bg-[#1b1e25] border-l border-[#262932] shadow-[-4px_0_8px_rgba(0,0,0,0.35)] whitespace-nowrap">Assign Action</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
                 {visibleTasks.map((task, idx) => {
                   const estBid = task.estimatedBid !== undefined && task.estimatedBid !== null ? task.estimatedBid : (task.estimatedHours ? task.estimatedHours / 8 : 0);
                   const tgtBid = task.targetBid !== undefined && task.targetBid !== null ? task.targetBid : (task.targetHours ? task.targetHours / 8 : estBid);
@@ -771,12 +1130,12 @@ export default function DepartmentQueuePage() {
                   const hasAnyArtists = parsedAssignments.length > 0 || !!task.assignedArtist || !!task.assignedArtistId;
 
                   const isCompleted = task.statusId === 4 || task.status === 'Completed';
-                  const isReview = task.statusId === 3 || task.status === 'Review';
-                  const isRework = task.statusId === 5 || task.status === 'Rework';
-                  const isInProgress = hasAnyArtists && (task.statusId === 2 || task.status === 'In Progress');
-                  const isAssigned = hasAnyArtists && (task.statusId === 1 || task.status === 'Assigned');
-                  const isUnassigned = !hasAnyArtists || task.status === 'Unassigned' || !task.statusId;
-                  const displayStatus = !hasAnyArtists ? 'Unassigned' : (task.status || 'Unassigned');
+                  const isReview = !isCompleted && (task.statusId === 3 || task.status === 'Review');
+                  const isRework = !isCompleted && !isReview && (task.statusId === 5 || task.status === 'Rework');
+                  const isInProgress = !isCompleted && !isReview && !isRework && hasAnyArtists && (task.statusId === 2 || task.status === 'In Progress');
+                  const isAssigned = !isCompleted && !isReview && !isRework && !isInProgress && hasAnyArtists && (task.statusId === 1 || task.status === 'Assigned');
+                  const isUnassigned = !hasAnyArtists || (!isCompleted && (task.status === 'Unassigned' || !task.statusId));
+                  const displayStatus = isCompleted ? 'Completed' : (!hasAnyArtists ? 'Unassigned' : (task.status || 'Unassigned'));
 
                   const isOverdue = task.dueDate && new Date(task.dueDate) < new Date() && !isCompleted;
 
@@ -792,10 +1151,10 @@ export default function DepartmentQueuePage() {
                   return (
                     <TableRow
                       key={`task-${task.taskId || task.id || idx}`}
-                      className="border-sidebar-border hover:bg-sidebar-accent/30 h-16 cursor-pointer transition-colors"
+                      className="group border-sidebar-border bg-[#12141a] hover:bg-[#1a1d25] h-16 cursor-pointer transition-colors"
                       onClick={() => router.push(departmentTaskHref(task.taskId || task.id, selectedStage))}
                     >
-                      <TableCell className="pl-6 font-mono">
+                      <TableCell className="pl-6 font-mono sticky left-0 z-10 bg-[#12141a] group-hover:bg-[#1a1d25] min-w-[210px] border-r border-[#262932] shadow-[4px_0_8px_rgba(0,0,0,0.35)]">
                         <p className="font-bold text-white text-sm tracking-tight">{task.taskCode}</p>
                         <p className="text-[10px] text-muted-foreground uppercase">{task.shotCode}</p>
                       </TableCell>
@@ -811,6 +1170,12 @@ export default function DepartmentQueuePage() {
                         </Badge>
                       </TableCell>
 
+                      <TableCell>
+                        <Badge variant="outline" className={cn("uppercase text-[10px] font-bold", getComplexityBadgeClass(task.complexity))}>
+                          {formatComplexity(task.complexity)}
+                        </Badge>
+                      </TableCell>
+
                       <TableCell className="text-xs text-white font-medium py-2 align-top">
                         <ArtistCell
                           task={task}
@@ -818,21 +1183,74 @@ export default function DepartmentQueuePage() {
                           handleOpenReassignModal={handleOpenReassignModal}
                           handleOpenUnassignModal={handleOpenUnassignModal}
                           handleOpenAssignModal={handleOpenAssignModal}
+                          handleOpenZeroBidCompleteModal={handleOpenZeroBidCompleteModal}
+                          handleOpenUnassignedCompleteModal={handleOpenUnassignedCompleteModal}
+                          isSuperAdmin={isSuperAdmin}
                           tgtBid={tgtBid}
                         />
                       </TableCell>
 
                       <TableCell>
-                        <Badge className={cn(
-                          "uppercase text-[10px] font-bold",
-                          isCompleted ? "bg-emerald-500/20 text-emerald-400 border border-emerald-500/30" :
-                          isReview ? "bg-amber-500/20 text-amber-400 border border-amber-500/30 animate-pulse" :
-                          isRework ? "bg-purple-500/20 text-purple-400 border border-purple-500/30" :
-                          isInProgress ? "bg-blue-500/20 text-blue-400" :
-                          isAssigned ? "bg-green-500/20 text-green-400" : "bg-sidebar-accent text-muted-foreground"
-                        )}>
-                          {displayStatus}
-                        </Badge>
+                        <div className="flex flex-col gap-1 items-start">
+                          <Badge className={cn(
+                            "uppercase text-[10px] font-bold",
+                            isCompleted ? "bg-emerald-500/20 text-emerald-400 border border-emerald-500/30" :
+                            isReview ? "bg-amber-500/20 text-amber-400 border border-amber-500/30 animate-pulse" :
+                            isRework ? "bg-purple-500/20 text-purple-400 border border-purple-500/30" :
+                            isInProgress ? "bg-blue-500/20 text-blue-400" :
+                            isAssigned ? "bg-green-500/20 text-green-400" : "bg-sidebar-accent text-muted-foreground"
+                          )}>
+                            {displayStatus}
+                          </Badge>
+                          {task.workflowStatus && (
+                            <Badge
+                              variant="outline"
+                              className={cn("text-[9px] font-medium px-1.5 py-0", getWorkflowStateMeta(task.workflowStatus).badgeClass)}
+                            >
+                              {getWorkflowStateMeta(task.workflowStatus).label}
+                            </Badge>
+                          )}
+                        </div>
+                      </TableCell>
+
+                      <TableCell onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setKbHistoryTaskId(Number(task.taskId || task.id));
+                            setKbHistoryOpen(true);
+                          }}
+                          data-testid={`dept-internal-kb-${task.taskId || task.id}`}
+                          title={`Lead KB: ${task.leadKbCount ?? 0} | Sup KB: ${task.supKbCount ?? 0} | Legacy Internal: ${task.legacyInternalKbCount ?? 0}`}
+                          className="inline-flex flex-col items-start gap-0.5 px-2.5 py-1 rounded-md bg-sidebar-accent/40 hover:bg-sidebar-accent border border-sidebar-border text-left transition-colors"
+                        >
+                          <span className="font-mono text-xs font-bold text-orange-300">
+                            {task.internalKbCount ?? 0}
+                          </span>
+                          {(Number(task.internalKbCount ?? 0) > 0) && (
+                            <span className="text-[10px] text-muted-foreground font-mono whitespace-nowrap">
+                              L:{task.leadKbCount ?? 0} S:{task.supKbCount ?? 0}
+                              {Number(task.legacyInternalKbCount ?? 0) > 0 ? ` Lg:${task.legacyInternalKbCount}` : ''}
+                            </span>
+                          )}
+                        </button>
+                      </TableCell>
+
+                      <TableCell onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setKbHistoryTaskId(Number(task.taskId || task.id));
+                            setKbHistoryOpen(true);
+                          }}
+                          data-testid={`dept-client-kb-${task.taskId || task.id}`}
+                          title="View Client KB history"
+                          className="inline-flex items-center justify-center min-w-[2.25rem] px-2.5 py-1 rounded-md bg-sidebar-accent/40 hover:bg-sidebar-accent border border-sidebar-border font-mono text-xs font-bold text-red-300 transition-colors"
+                        >
+                          {task.clientKbCount ?? 0}
+                        </button>
                       </TableCell>
 
                       <TableCell className="font-mono text-xs text-white">
@@ -857,36 +1275,90 @@ export default function DepartmentQueuePage() {
                         )}
                       </TableCell>
 
-                      <TableCell className="pr-6 text-right" onClick={(e) => e.stopPropagation()}>
-                        {!hasAnyArtists ? (
-                          <Button size="sm" variant="outline" className="hover:bg-crimson hover:text-white transition-all text-xs border-sidebar-border" onClick={(e) => handleOpenAssignModal(e, task)}>
-                            Assign Artist
-                          </Button>
-                        ) : (
-                          <div className="flex items-center justify-end gap-2">
-                            <Button size="sm" variant="outline" className="hover:bg-yellow-500 hover:text-white transition-all text-xs border-sidebar-border" onClick={(e) => handleOpenAdjustModal(e, task)}>
-                              Adjust Assigned Bid
-                            </Button>
-                            {actionRemainingBid > 0.001 ? (
-                              <Button size="sm" variant="outline" className="hover:bg-crimson hover:text-white transition-all text-xs border-sidebar-border text-crimson" onClick={(e) => handleOpenAssignModal(e, task)}>
-                                Assign Artist
-                              </Button>
-                            ) : actionRemainingBid >= -0.001 ? (
-                              <Badge variant="outline" className="text-muted-foreground border-sidebar-border bg-sidebar-accent/20 cursor-default px-3 py-1.5 rounded-md font-normal h-8 flex items-center justify-center">
-                                Fully Allocated
+                      <TableCell className="pr-6 pl-3 text-right sticky right-0 z-10 bg-[#12141a] group-hover:bg-[#1a1d25] border-l border-[#262932] shadow-[-4px_0_8px_rgba(0,0,0,0.35)]" onClick={(e) => e.stopPropagation()}>
+                        <div className="flex flex-wrap items-center justify-end gap-2">
+                          {!hasAnyArtists ? (
+                            isCompleted ? (
+                              <Badge variant="outline" className="bg-emerald-500/15 text-emerald-400 border-emerald-500/30 px-3 py-1.5 rounded-md font-semibold h-8 flex items-center justify-center">
+                                Completed
                               </Badge>
                             ) : (
-                              <Badge variant="outline" className="text-red-400 border-red-500/30 bg-red-500/10 cursor-default px-3 py-1.5 rounded-md font-normal h-8 flex items-center justify-center">
-                                Over Allocated
-                              </Badge>
-                            )}
-                            <Button size="sm" variant="ghost" className="text-xs text-muted-foreground hover:text-white gap-1" asChild>
-                              <Link href={departmentTaskHref(task.taskId || task.id, selectedStage)}>
-                                View <ExternalLink className="w-3 h-3" />
-                              </Link>
-                            </Button>
-                          </div>
-                        )}
+                              <>
+                                <Button size="sm" variant="outline" className="hover:bg-crimson hover:text-white transition-all text-xs border-sidebar-border" onClick={(e) => handleOpenAssignModal(e, task)}>
+                                  Assign Artist
+                                </Button>
+                                {isSuperAdmin && (
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    className="text-xs border-emerald-500/30 text-emerald-400 hover:bg-emerald-500/15 hover:text-emerald-300"
+                                    onClick={(e) => handleOpenUnassignedCompleteModal(e, task)}
+                                  >
+                                    <CheckCircle className="w-3.5 h-3.5 mr-1" /> Mark as Complete
+                                  </Button>
+                                )}
+                              </>
+                            )
+                          ) : (
+                            <>
+                              <Button size="sm" variant="outline" className="hover:bg-yellow-500 hover:text-white transition-all text-xs border-sidebar-border" onClick={(e) => handleOpenAdjustModal(e, task)}>
+                                Adjust Assigned Bid
+                              </Button>
+                              {actionRemainingBid > 0.001 ? (
+                                <Button size="sm" variant="outline" className="hover:bg-crimson hover:text-white transition-all text-xs border-sidebar-border text-crimson" onClick={(e) => handleOpenAssignModal(e, task)}>
+                                  Assign Artist
+                                </Button>
+                              ) : actionRemainingBid >= -0.001 ? (
+                                <Badge variant="outline" className="text-muted-foreground border-sidebar-border bg-sidebar-accent/20 cursor-default px-3 py-1.5 rounded-md font-normal h-8 flex items-center justify-center">
+                                  Fully Allocated
+                                </Badge>
+                              ) : (
+                                <Badge variant="outline" className="text-red-400 border-red-500/30 bg-red-500/10 cursor-default px-3 py-1.5 rounded-md font-normal h-8 flex items-center justify-center">
+                                  Over Allocated
+                                </Badge>
+                              )}
+                              <Button size="sm" variant="ghost" className="text-xs text-muted-foreground hover:text-white gap-1" asChild>
+                                <Link href={departmentTaskHref(task.taskId || task.id, selectedStage)}>
+                                  View <ExternalLink className="w-3 h-3" />
+                                </Link>
+                              </Button>
+                            </>
+                          )}
+                          <DropdownMenu>
+                            <DropdownMenuTrigger asChild>
+                              <Button
+                                type="button"
+                                size="icon"
+                                variant="ghost"
+                                className="h-8 w-8 text-muted-foreground hover:text-white"
+                                aria-label={`Task actions for ${task.taskCode}`}
+                                data-testid={`task-actions-menu-${task.taskId || task.id}`}
+                              >
+                                <MoreVertical className="w-4 h-4" />
+                              </Button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end" className="bg-card border-sidebar-border text-xs">
+                              <DropdownMenuItem
+                                onClick={() => router.push(departmentTaskHref(task.taskId || task.id, selectedStage))}
+                                className="gap-2 cursor-pointer"
+                                data-testid={`view-task-detail-action-${task.taskId || task.id}`}
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" />
+                                View Task Detail
+                              </DropdownMenuItem>
+                              {isAdmin && (
+                                <DropdownMenuItem
+                                  onClick={(e) => handleOpenDeleteModal(e, task)}
+                                  className="gap-2 cursor-pointer text-red-400 focus:text-red-300"
+                                  data-testid={`delete-task-action-${task.taskId || task.id}`}
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  Delete Task
+                                </DropdownMenuItem>
+                              )}
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        </div>
                       </TableCell>
                     </TableRow>
                   );
@@ -894,16 +1366,15 @@ export default function DepartmentQueuePage() {
 
                 {visibleTasks.length === 0 && !loading && (
                   <TableRow>
-                    <TableCell colSpan={11} className="text-center py-20 text-muted-foreground">
+                    <TableCell colSpan={14} className="text-center py-20 text-muted-foreground">
                       <CheckCircle className="w-10 h-10 mx-auto mb-3 text-green-500/30" />
                       <p className="text-base font-bold text-white mb-1">No Queue Tasks Found</p>
-                      <p className="text-xs">No tasks match the selected stage, project, status, or search query.</p>
+                      <p className="text-xs">No tasks match the selected stage, project, reel, batch, status, or search query.</p>
                     </TableCell>
                   </TableRow>
                 )}
               </TableBody>
             </Table>
-          </div>
         </Card>
 
         {/* Task Assignment Dialog */}
@@ -1533,6 +2004,307 @@ export default function DepartmentQueuePage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* Zero-Bid Assignment Completion Confirmation Modal (Super Admin ONLY) */}
+      <Dialog open={zeroBidCompleteModalOpen} onOpenChange={setZeroBidCompleteModalOpen}>
+        <DialogContent className="bg-card border-sidebar-border max-w-md">
+          <DialogHeader>
+            <DialogTitle className="text-xl font-headline text-emerald-400 flex items-center gap-2">
+              <CheckCircle className="w-5 h-5" /> Mark Zero-Bid Assignment Complete
+            </DialogTitle>
+            <DialogDescription className="text-muted-foreground">
+              Confirm completing this zero-Bid assignment so task, shot, and project completion recalculate accurately.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-4 py-2">
+            <div className="bg-sidebar-accent/30 p-3.5 rounded-lg border border-sidebar-border space-y-2 text-xs">
+              <div className="flex justify-between items-center">
+                <span className="text-muted-foreground">Affected Artist</span>
+                <span className="font-bold text-white">{selectedAssignment?.artistName || 'Artist'}</span>
+              </div>
+              <div className="flex justify-between items-center">
+                <span className="text-muted-foreground">Task / Shot</span>
+                <span className="font-mono font-bold text-white">
+                  {selectedTask?.taskCode} {selectedTask?.shotCode ? `(${selectedTask.shotCode})` : ''}
+                </span>
+              </div>
+              <div className="flex justify-between items-center">
+                <span className="text-muted-foreground">Allocated Target Bid</span>
+                <span className="font-mono font-bold text-emerald-400">
+                  {((Number(selectedAssignment?.targetHours || 0)) / 8).toFixed(2)} Bid ({Number(selectedAssignment?.targetHours || 0).toFixed(2)} hrs)
+                </span>
+              </div>
+              <div className="flex justify-between items-center">
+                <span className="text-muted-foreground">Current Assignment Status</span>
+                <span className="font-bold text-amber-400">{selectedAssignment?.status || 'Assigned'}</span>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <Label className="text-xs font-bold uppercase text-muted-foreground">Audit Remarks (Optional)</Label>
+              <Input
+                placeholder="Reason for marking zero-Bid assignment complete..."
+                className="bg-background border-sidebar-border text-xs"
+                value={zeroBidRemarks}
+                onChange={(e) => setZeroBidRemarks(e.target.value)}
+                maxLength={300}
+              />
+            </div>
+
+            <div className="p-3 bg-emerald-500/10 border border-emerald-500/20 rounded text-[11px] text-emerald-200 leading-relaxed">
+              Only this artist assignment will be updated to <strong>Completed</strong>. Other artists&apos; assignments on this task remain untouched.
+            </div>
+          </div>
+
+          <DialogFooter className="gap-2">
+            <Button
+              variant="outline"
+              className="flex-1 border-sidebar-border"
+              onClick={() => setZeroBidCompleteModalOpen(false)}
+              disabled={completingZeroBid}
+            >
+              Cancel
+            </Button>
+            <Button
+              className="flex-1 bg-emerald-600 hover:bg-emerald-500 text-white font-bold"
+              onClick={handleExecuteZeroBidComplete}
+              disabled={completingZeroBid}
+            >
+              {completingZeroBid ? 'Completing...' : 'Confirm Mark Complete'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Unassigned Task Completion Confirmation Modal (Super Admin ONLY) */}
+      <Dialog open={unassignedCompleteModalOpen} onOpenChange={setUnassignedCompleteModalOpen}>
+        <DialogContent className="bg-card border-sidebar-border max-w-md">
+          <DialogHeader>
+            <DialogTitle className="text-xl font-headline text-emerald-400 flex items-center gap-2">
+              <CheckCircle className="w-5 h-5" /> Mark Unassigned Task Complete
+            </DialogTitle>
+            <DialogDescription className="text-muted-foreground">
+              Confirm completing this unassigned task without creating any artist assignment.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-4 py-2">
+            <div className="bg-sidebar-accent/30 p-3.5 rounded-lg border border-sidebar-border space-y-2 text-xs">
+              <div className="flex justify-between items-center">
+                <span className="text-muted-foreground">Task Code</span>
+                <span className="font-mono font-bold text-white">{selectedTask?.taskCode || '-'}</span>
+              </div>
+              <div className="flex justify-between items-center">
+                <span className="text-muted-foreground">Shot Code</span>
+                <span className="font-mono font-bold text-white">{selectedTask?.shotCode || '-'}</span>
+              </div>
+              <div className="flex justify-between items-center">
+                <span className="text-muted-foreground">Estimated Bid</span>
+                <span className="font-mono font-bold text-emerald-400">
+                  {(() => {
+                    const est = selectedTask?.estimatedBid !== undefined && selectedTask?.estimatedBid !== null
+                      ? Number(selectedTask.estimatedBid)
+                      : (Number(selectedTask?.estimatedHours || 0) / 8);
+                    return `${est.toFixed(2)} Bid (${Number(selectedTask?.estimatedHours || 0).toFixed(2)} hrs)`;
+                  })()}
+                </span>
+              </div>
+              <div className="flex justify-between items-center">
+                <span className="text-muted-foreground">Current Status</span>
+                <span className="font-bold text-amber-400">{selectedTask?.status || 'Unassigned'}</span>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <Label className="text-xs font-bold uppercase text-muted-foreground">Audit Remarks (Optional)</Label>
+              <Input
+                placeholder="Reason for marking unassigned task complete..."
+                className="bg-background border-sidebar-border text-xs"
+                value={unassignedRemarks}
+                onChange={(e) => setUnassignedRemarks(e.target.value)}
+                maxLength={300}
+              />
+            </div>
+
+            <div className="p-3 bg-emerald-500/10 border border-emerald-500/20 rounded text-[11px] text-emerald-200 leading-relaxed">
+              This task will be marked <strong>Completed</strong> directly with no artist assignment created, and Shot / Project completion will recalculate automatically.
+            </div>
+          </div>
+
+          <DialogFooter className="gap-2">
+            <Button
+              variant="outline"
+              className="flex-1 border-sidebar-border"
+              onClick={() => setUnassignedCompleteModalOpen(false)}
+              disabled={completingUnassigned}
+            >
+              Cancel
+            </Button>
+            <Button
+              className="flex-1 bg-emerald-600 hover:bg-emerald-500 text-white font-bold"
+              onClick={handleExecuteUnassignedComplete}
+              disabled={completingUnassigned}
+            >
+              {completingUnassigned ? 'Completing...' : 'Confirm Mark Complete'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Safe Delete Task Confirmation Dialog (Admin / Super Admin ONLY) */}
+      <Dialog open={deleteModalOpen} onOpenChange={setDeleteModalOpen}>
+        <DialogContent className="bg-card border-sidebar-border text-white max-w-lg">
+          <DialogHeader>
+            <DialogTitle className="text-lg font-headline flex items-center gap-2">
+              {deletePreview?.canDelete ? (
+                <Trash2 className="w-5 h-5 text-red-400" />
+              ) : (
+                <ShieldAlert className="w-5 h-5 text-amber-400" />
+              )}
+              {deletePreview?.canDelete ? 'Delete Unused Production Task' : 'Task Deletion Check'}
+            </DialogTitle>
+            <DialogDescription className="text-xs text-muted-foreground">
+              Any task without production activity or dependencies can be soft-deleted (`IsActive = 0, IsDeleted = 1`). Related shots, import batches, other tasks, and all audit history remain untouched.
+            </DialogDescription>
+          </DialogHeader>
+
+          {deletePreviewLoading ? (
+            <div className="py-8 flex items-center justify-center gap-2 text-xs text-muted-foreground">
+              <RefreshCw className="w-4 h-4 animate-spin" />
+              Checking assignments, TimeLogs, reviews, reworks, comments, attachments, transfers, notifications, and history...
+            </div>
+          ) : deletePreview ? (
+            <div className="space-y-4 text-xs">
+              <div className="grid grid-cols-2 gap-3 rounded-md border border-sidebar-border bg-sidebar-accent/30 p-3">
+                <div>
+                  <span className="text-muted-foreground block">Task Code</span>
+                  <span className="font-mono font-bold text-white">{deletePreview.taskCode}</span>
+                </div>
+                <div>
+                  <span className="text-muted-foreground block">Source</span>
+                  <Badge variant="outline" className="mt-0.5 text-[10px] border-blue-500/40 text-blue-300 bg-blue-500/10">
+                    {deletePreview.creationSource}
+                  </Badge>
+                </div>
+                <div>
+                  <span className="text-muted-foreground block">Shot / Project</span>
+                  <span className="font-semibold text-white">
+                    {deletePreview.shotCode} {deletePreview.projectName ? `(${deletePreview.projectName})` : ''}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-muted-foreground block">Stage / Status</span>
+                  <span className="font-semibold text-white">
+                    {deletePreview.stage} · {deletePreview.statusName}
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-center">
+                <div className="rounded border border-sidebar-border bg-sidebar/50 p-2">
+                  <span className="text-[10px] text-muted-foreground block">Assignments</span>
+                  <span className="font-mono font-bold text-white">
+                    {deletePreview.dependencies.assignmentCount + deletePreview.dependencies.assignmentHistoryCount}
+                  </span>
+                </div>
+                <div className="rounded border border-sidebar-border bg-sidebar/50 p-2">
+                  <span className="text-[10px] text-muted-foreground block">TimeLogs</span>
+                  <span className="font-mono font-bold text-white">
+                    {deletePreview.dependencies.timeLogCount} ({deletePreview.dependencies.loggedHours.toFixed(2)}h)
+                  </span>
+                </div>
+                <div className="rounded border border-sidebar-border bg-sidebar/50 p-2">
+                  <span className="text-[10px] text-muted-foreground block">Reviews / Reworks</span>
+                  <span className="font-mono font-bold text-white">
+                    {deletePreview.dependencies.reviewCount + deletePreview.dependencies.reworkCount}
+                  </span>
+                </div>
+                <div className="rounded border border-sidebar-border bg-sidebar/50 p-2">
+                  <span className="text-[10px] text-muted-foreground block">Comments / Attachments</span>
+                  <span className="font-mono font-bold text-white">
+                    {deletePreview.dependencies.commentCount + deletePreview.dependencies.attachmentCount}
+                  </span>
+                </div>
+                <div className="rounded border border-sidebar-border bg-sidebar/50 p-2">
+                  <span className="text-[10px] text-muted-foreground block">Transfers / Alerts</span>
+                  <span className="font-mono font-bold text-white">
+                    {deletePreview.dependencies.transferCount + deletePreview.dependencies.notificationCount}
+                  </span>
+                </div>
+                <div className="rounded border border-sidebar-border bg-sidebar/50 p-2">
+                  <span className="text-[10px] text-muted-foreground block">History / Status Logs</span>
+                  <span className="font-mono font-bold text-white">
+                    {deletePreview.dependencies.historyCount + deletePreview.dependencies.workStatusLogCount}
+                  </span>
+                </div>
+              </div>
+
+              {!deletePreview.canDelete ? (
+                <div className="rounded-md border border-amber-700/60 bg-amber-950/40 p-3 text-amber-200 space-y-1">
+                  <p className="font-bold flex items-center gap-1.5">
+                    <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0" />
+                    Deletion Blocked Due to Existing Dependencies
+                  </p>
+                  <ul className="list-disc pl-5 space-y-0.5 text-[11px]">
+                    {deletePreview.blockingReasons.map((r, i) => (
+                      <li key={i}>{r}</li>
+                    ))}
+                  </ul>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div className="rounded-md border border-emerald-700/50 bg-emerald-950/30 p-3 text-emerald-200 text-[11px]">
+                    Zero dependencies verified. Soft-deleting removes this task from active queues while preserving its database record, related shot/import batch, and full audit history.
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="task-delete-reason" className="text-xs font-semibold text-zinc-200 block">
+                      Deletion Reason <span className="text-red-400">*</span>
+                    </Label>
+                    <Textarea
+                      id="task-delete-reason"
+                      value={deleteReason}
+                      onChange={(e) => setDeleteReason(e.target.value)}
+                      placeholder="Explain why this unused task is being soft-deleted..."
+                      rows={3}
+                      className="bg-sidebar border-sidebar-border text-xs text-white"
+                      data-testid="delete-task-reason-input"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : null}
+
+          <DialogFooter className="gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setDeleteModalOpen(false)}
+              disabled={deletingTask}
+            >
+              Close
+            </Button>
+            {deletePreview?.canDelete && (
+              <Button
+                type="button"
+                variant="destructive"
+                onClick={handleExecuteDeleteTask}
+                disabled={deletingTask || deleteReason.trim().length === 0}
+                data-testid="confirm-delete-task-btn"
+              >
+                {deletingTask ? <RefreshCw className="w-3.5 h-3.5 mr-1.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5 mr-1.5" />}
+                Confirm Delete Task
+              </Button>
+            )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <TaskKbHistoryDialog
+        taskId={kbHistoryTaskId}
+        open={kbHistoryOpen}
+        onOpenChange={setKbHistoryOpen}
+      />
     </div>
   </DashboardLayout>
 );

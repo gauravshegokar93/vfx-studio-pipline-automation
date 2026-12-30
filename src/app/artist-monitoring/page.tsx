@@ -1,7 +1,8 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { DashboardLayout } from '@/components/layout/DashboardLayout';
+import { usePersistentPageState, useDebouncedValue, useScrollRestoration } from '@/hooks/usePersistentPageState';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -46,22 +47,74 @@ export default function ArtistMonitoringPage() {
   const effectiveRole = (currentUser as any)?.roleName || authRole || '';
   const isAuthorizedRole = MONITORING_ALLOWED_ROLES.includes(effectiveRole);
 
-  const [viewMode, setViewMode] = useState<'overview' | 'morning' | 'evening'>('overview');
+  const DEFAULT_REPORT_DATE = (() => {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  })();
 
-  // Overview Filters & Pagination State
-  const [departmentId, setDepartmentId] = useState<string>('all');
-  const [projectId, setProjectId] = useState<string>('all');
-  const [loginStatus, setLoginStatus] = useState<string>('all');
-  const [workStatus, setWorkStatus] = useState<string>('all');
-  const [taskStatus, setTaskStatus] = useState<string>('all');
-  const [includeInactive, setIncludeInactive] = useState<string>('true');
-  const [startDate, setStartDate] = useState<string>('');
-  const [endDate, setEndDate] = useState<string>('');
-  const [searchQuery, setSearchQuery] = useState<string>('');
-  const [sortBy, setSortBy] = useState<string>('fullName');
-  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
-  const [page, setPage] = useState<number>(1);
+  const {
+    state: pageState,
+    updateFields: updatePageState,
+    resetState: resetPageState,
+    hydrated,
+  } = usePersistentPageState({
+    pageKey: '/artist-monitoring',
+    urlKeys: ['viewMode', 'departmentId', 'projectId', 'sortBy', 'sortDir', 'page'],
+    defaults: {
+      viewMode: 'overview' as 'overview' | 'morning' | 'evening',
+      departmentId: 'all',
+      projectId: 'all',
+      loginStatus: 'all',
+      workStatus: 'all',
+      taskStatus: 'all',
+      includeInactive: 'true',
+      startDate: '',
+      endDate: '',
+      searchQuery: '',
+      sortBy: 'fullName',
+      sortDir: 'asc' as 'asc' | 'desc',
+      page: 1,
+      reportDate: DEFAULT_REPORT_DATE,
+      reportDeptId: 'all',
+    },
+  });
+
+  const {
+    viewMode,
+    departmentId,
+    projectId,
+    loginStatus,
+    workStatus,
+    taskStatus,
+    includeInactive,
+    startDate,
+    endDate,
+    searchQuery,
+    sortBy,
+    sortDir,
+    page,
+    reportDate,
+    reportDeptId,
+  } = pageState;
   const pageSize = 20;
+  const debouncedSearch = useDebouncedValue(searchQuery, 250);
+
+  const setViewMode = (val: 'overview' | 'morning' | 'evening') => updatePageState({ viewMode: val });
+  const setDepartmentId = (val: string) => updatePageState({ departmentId: val, page: 1 });
+  const setProjectId = (val: string) => updatePageState({ projectId: val, page: 1 });
+  const setLoginStatus = (val: string) => updatePageState({ loginStatus: val, page: 1 });
+  const setWorkStatus = (val: string) => updatePageState({ workStatus: val, page: 1 });
+  const setTaskStatus = (val: string) => updatePageState({ taskStatus: val, page: 1 });
+  const setIncludeInactive = (val: string) => updatePageState({ includeInactive: val, page: 1 });
+  const setStartDate = (val: string) => updatePageState({ startDate: val, page: 1 });
+  const setEndDate = (val: string) => updatePageState({ endDate: val, page: 1 });
+  const setSearchQuery = (val: string) => updatePageState({ searchQuery: val, page: 1 });
+  const setPage = (updater: number | ((p: number) => number)) => {
+    const next = typeof updater === 'function' ? updater(page) : updater;
+    updatePageState({ page: next });
+  };
+  const setReportDate = (val: string) => updatePageState({ reportDate: val });
+  const setReportDeptId = (val: string) => updatePageState({ reportDeptId: val });
 
   // Overview Data State
   const [overview, setOverview] = useState<MonitoringOverviewResponse | null>(null);
@@ -69,20 +122,16 @@ export default function ArtistMonitoringPage() {
   const [overviewError, setOverviewError] = useState<string | null>(null);
 
   // Reports State
-  const [reportDate, setReportDate] = useState<string>(() => {
-    const now = new Date();
-    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-  });
-  const [reportDeptId, setReportDeptId] = useState<string>('all');
   const [reportData, setReportData] = useState<MonitoringReportResponse | null>(null);
   const [loadingReport, setLoadingReport] = useState<boolean>(false);
   const [reportError, setReportError] = useState<string | null>(null);
 
   // Selected Artist Detail Drawer
   const [selectedArtistId, setSelectedArtistId] = useState<number | null>(null);
+  const tableContainerRef = useRef<HTMLDivElement | null>(null);
 
   const loadOverview = useCallback(async () => {
-    if (!isAuthorizedRole) return;
+    if (!hydrated || !isAuthorizedRole) return;
     setLoadingOverview(true);
     setOverviewError(null);
     try {
@@ -95,7 +144,7 @@ export default function ArtistMonitoringPage() {
         includeInactive,
         startDate: startDate || undefined,
         endDate: endDate || undefined,
-        search: searchQuery.trim() || undefined,
+        search: debouncedSearch.trim() || undefined,
         sortBy,
         sortDir,
         page,
@@ -108,6 +157,7 @@ export default function ArtistMonitoringPage() {
       setLoadingOverview(false);
     }
   }, [
+    hydrated,
     isAuthorizedRole,
     departmentId,
     projectId,
@@ -117,14 +167,14 @@ export default function ArtistMonitoringPage() {
     includeInactive,
     startDate,
     endDate,
-    searchQuery,
+    debouncedSearch,
     sortBy,
     sortDir,
     page
   ]);
 
   const loadReport = useCallback(async () => {
-    if (!isAuthorizedRole || viewMode === 'overview') return;
+    if (!hydrated || !isAuthorizedRole || viewMode === 'overview') return;
     setLoadingReport(true);
     setReportError(null);
     try {
@@ -151,14 +201,18 @@ export default function ArtistMonitoringPage() {
     }
   }, [viewMode, loadReport]);
 
+  useScrollRestoration({
+    pageKey: '/artist-monitoring',
+    isReady: hydrated && (viewMode === 'overview' ? (!loadingOverview && overview !== null) : (!loadingReport && reportData !== null)),
+    tableRef: tableContainerRef,
+  });
+
   const handleSort = (field: string) => {
     if (sortBy === field) {
-      setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+      updatePageState({ sortDir: sortDir === 'asc' ? 'desc' : 'asc', page: 1 });
     } else {
-      setSortBy(field);
-      setSortDir('desc');
+      updatePageState({ sortBy: field, sortDir: 'desc', page: 1 });
     }
-    setPage(1);
   };
 
   if (!isAuthorizedRole) {
@@ -294,11 +348,7 @@ export default function ArtistMonitoringPage() {
             </div>
 
             {/* KPI Cards: Bid & Working Hours */}
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
-              <Card className="bg-card border-none p-4 shadow-md">
-                <p className="text-[10px] font-bold text-muted-foreground uppercase">Total Estimated Bid</p>
-                <h3 className="text-2xl font-headline text-white mt-1">{(kpis?.totalEstimatedBid ?? 0).toFixed(2)} Bid</h3>
-              </Card>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
               <Card className="bg-card border-none p-4 shadow-md">
                 <p className="text-[10px] font-bold text-blue-400 uppercase">Total Target Bid</p>
                 <h3 className="text-2xl font-headline text-blue-400 mt-1">{(kpis?.totalTargetBid ?? 0).toFixed(2)} Bid</h3>
@@ -516,15 +566,7 @@ export default function ArtistMonitoringPage() {
                     variant="outline"
                     size="sm"
                     onClick={() => {
-                      setDepartmentId('all');
-                      setProjectId('all');
-                      setLoginStatus('all');
-                      setWorkStatus('all');
-                      setTaskStatus('all');
-                      setStartDate('');
-                      setEndDate('');
-                      setSearchQuery('');
-                      setPage(1);
+                      resetPageState({ viewMode, includeInactive, reportDate, reportDeptId });
                     }}
                     className="h-7 text-xs border-sidebar-border"
                   >
@@ -545,52 +587,73 @@ export default function ArtistMonitoringPage() {
                 <div className="p-16 text-center text-muted-foreground">Loading Artist Monitoring telemetry...</div>
               ) : overview && overview.items.length > 0 ? (
                 <>
-                  <div className="overflow-x-auto">
-                    <Table>
-                      <TableHeader className="bg-sidebar-accent/50">
-                        <TableRow className="border-sidebar-border h-12 text-[11px] uppercase">
-                          <TableHead className="pl-4 cursor-pointer" onClick={() => handleSort('fullName')}>
-                            <span className="flex items-center gap-1">Artist <ArrowUpDown className="w-3 h-3" /></span>
-                          </TableHead>
-                          <TableHead className="cursor-pointer" onClick={() => handleSort('departmentName')}>Department</TableHead>
-                          <TableHead className="cursor-pointer" onClick={() => handleSort('workStatus')}>Work Status</TableHead>
-                          <TableHead>First Login</TableHead>
-                          <TableHead>Last Activity</TableHead>
-                          <TableHead className="text-right cursor-pointer" onClick={() => handleSort('totalLoginSeconds')}>Login Dur.</TableHead>
-                          <TableHead className="text-right cursor-pointer" onClick={() => handleSort('todayBreakSeconds')}>Today Break</TableHead>
-                          <TableHead className="text-right cursor-pointer" onClick={() => handleSort('todayIdleSeconds')}>Today Idle</TableHead>
-                          <TableHead className="text-right cursor-pointer" onClick={() => handleSort('totalAssignments')}>Assigned</TableHead>
-                          <TableHead className="text-right cursor-pointer" onClick={() => handleSort('completedTasks')}>Completed</TableHead>
-                          <TableHead className="text-right cursor-pointer" onClick={() => handleSort('inProgressTasks')}>In Prog.</TableHead>
-                          <TableHead className="text-right cursor-pointer" onClick={() => handleSort('reviewTasks')}>In Review</TableHead>
-                          <TableHead className="text-right cursor-pointer" onClick={() => handleSort('reworkTasks')}>Rework</TableHead>
-                          <TableHead className="text-right cursor-pointer" onClick={() => handleSort('targetBid')}>Target Bid</TableHead>
-                          <TableHead className="text-right cursor-pointer" onClick={() => handleSort('utilizedBid')}>Utilized Bid</TableHead>
-                          <TableHead className="text-right cursor-pointer" onClick={() => handleSort('remainingBid')}>Rem. Bid</TableHead>
-                          <TableHead className="text-right cursor-pointer" onClick={() => handleSort('actualWorkingHours')}>Work Hrs</TableHead>
-                          <TableHead className="text-right cursor-pointer" onClick={() => handleSort('completionPercent')}>Comp. %</TableHead>
-                          <TableHead className="pr-4 text-right">Action</TableHead>
-                        </TableRow>
-                      </TableHeader>
-                      <TableBody>
-                        {overview.items.map((row) => (
-                          <TableRow key={row.userId} className="border-sidebar-border hover:bg-sidebar-accent/20 text-xs">
-                            <TableCell className="pl-4">
-                              <div>
-                                <p className="font-bold text-white flex items-center gap-1.5">
-                                  {row.fullName}
-                                  {!row.isActive && (
-                                    <Badge variant="outline" className="text-[9px] text-red-400 border-red-500/30">Inactive</Badge>
-                                  )}
-                                </p>
-                                <p className="text-[10px] font-mono text-muted-foreground">{row.employeeCode}</p>
-                              </div>
-                            </TableCell>
-                            <TableCell>
-                              <Badge variant="outline" className="text-[10px] uppercase border-crimson/20 text-crimson">
-                                {row.departmentName}
-                              </Badge>
-                            </TableCell>
+                  <div className="flex items-center justify-between px-4 py-2 border-b border-sidebar-border/60 bg-sidebar-accent/20 text-[11px] text-muted-foreground">
+                    <span>Showing {overview.items.length} of {overview.pagination.total} artists</span>
+                    <span className="hidden sm:inline">Artist, Department &amp; Action pinned &bull; Scroll horizontally for telemetry</span>
+                  </div>
+                  <Table
+                    containerRef={tableContainerRef}
+                    dataTableScrollId="artist-monitoring-overview"
+                    containerClassName="max-h-[64vh] border-b border-sidebar-border/40"
+                  >
+                    <TableHeader sticky className="bg-[#1b1e25]">
+                      <TableRow className="border-sidebar-border h-11 text-[11px] uppercase hover:bg-transparent">
+                        <TableHead
+                          className="pl-4 pr-4 cursor-pointer sticky left-0 z-30 bg-[#1b1e25] min-w-[190px] w-[190px] max-w-[190px] box-border border-r border-[#262932] whitespace-nowrap"
+                          onClick={() => handleSort('fullName')}
+                        >
+                          <div className="w-[158px] flex items-center gap-1 overflow-hidden">
+                            <span>Artist</span>
+                            <ArrowUpDown className="w-3 h-3 shrink-0" />
+                            {sortBy === 'fullName' && <span className="text-[9px] text-crimson">({sortDir})</span>}
+                          </div>
+                        </TableHead>
+                        <TableHead
+                          className="cursor-pointer sticky left-[190px] z-30 bg-[#1b1e25] min-w-[120px] w-[120px] border-r border-[#262932] shadow-[4px_0_8px_rgba(0,0,0,0.35)] whitespace-nowrap"
+                          onClick={() => handleSort('departmentName')}
+                        >
+                          Department
+                        </TableHead>
+                        <TableHead className="cursor-pointer whitespace-nowrap" onClick={() => handleSort('workStatus')}>Work Status</TableHead>
+                        <TableHead className="whitespace-nowrap">First Login</TableHead>
+                        <TableHead className="whitespace-nowrap">Last Activity</TableHead>
+                        <TableHead className="text-right cursor-pointer whitespace-nowrap" onClick={() => handleSort('totalLoginSeconds')}>Login Dur.</TableHead>
+                        <TableHead className="text-right cursor-pointer whitespace-nowrap" onClick={() => handleSort('todayBreakSeconds')}>Today Break</TableHead>
+                        <TableHead className="text-right cursor-pointer whitespace-nowrap" onClick={() => handleSort('todayIdleSeconds')}>Today Idle</TableHead>
+                        <TableHead className="text-right cursor-pointer whitespace-nowrap" onClick={() => handleSort('totalAssignments')}>Assigned</TableHead>
+                        <TableHead className="text-right cursor-pointer whitespace-nowrap" onClick={() => handleSort('completedTasks')}>Completed</TableHead>
+                        <TableHead className="text-right cursor-pointer whitespace-nowrap" onClick={() => handleSort('inProgressTasks')}>In Prog.</TableHead>
+                        <TableHead className="text-right cursor-pointer whitespace-nowrap" onClick={() => handleSort('reviewTasks')}>In Review</TableHead>
+                        <TableHead className="text-right cursor-pointer whitespace-nowrap" onClick={() => handleSort('reworkTasks')}>Rework</TableHead>
+                        <TableHead className="text-right cursor-pointer whitespace-nowrap" onClick={() => handleSort('targetBid')}>Target Bid</TableHead>
+                        <TableHead className="text-right cursor-pointer whitespace-nowrap" onClick={() => handleSort('utilizedBid')}>Utilized Bid</TableHead>
+                        <TableHead className="text-right cursor-pointer whitespace-nowrap" onClick={() => handleSort('remainingBid')}>Rem. Bid</TableHead>
+                        <TableHead className="text-right cursor-pointer whitespace-nowrap" onClick={() => handleSort('actualWorkingHours')}>Work Hrs</TableHead>
+                        <TableHead className="text-right cursor-pointer whitespace-nowrap" onClick={() => handleSort('completionPercent')}>Comp. %</TableHead>
+                        <TableHead className="pr-4 pl-3 text-right sticky right-0 z-30 bg-[#1b1e25] min-w-[130px] border-l border-[#262932] shadow-[-4px_0_8px_rgba(0,0,0,0.35)] whitespace-nowrap">
+                          Action
+                        </TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {overview.items.map((row) => (
+                        <TableRow key={row.userId} className="group border-sidebar-border bg-[#12141a] hover:bg-[#1a1d25] text-xs">
+                          <TableCell className="pl-4 pr-4 sticky left-0 z-10 bg-[#12141a] group-hover:bg-[#1a1d25] min-w-[190px] w-[190px] max-w-[190px] box-border border-r border-[#262932]">
+                            <div className="w-[158px] overflow-hidden">
+                              <p className="font-bold text-white flex items-center gap-1.5" title={row.fullName}>
+                                <span className="truncate">{row.fullName}</span>
+                                {!row.isActive && (
+                                  <Badge variant="outline" className="text-[9px] text-red-400 border-red-500/30 shrink-0">Inactive</Badge>
+                                )}
+                              </p>
+                              <p className="text-[10px] font-mono text-muted-foreground truncate">{row.employeeCode}</p>
+                            </div>
+                          </TableCell>
+                          <TableCell className="sticky left-[190px] z-10 bg-[#12141a] group-hover:bg-[#1a1d25] min-w-[120px] w-[120px] border-r border-[#262932] shadow-[4px_0_8px_rgba(0,0,0,0.35)]">
+                            <Badge variant="outline" className="text-[10px] uppercase border-crimson/20 text-crimson">
+                              {row.departmentName}
+                            </Badge>
+                          </TableCell>
                             <TableCell>
                               {(() => {
                                 const code = row.workStatusCode || (row.isOnline ? 'WORKING' : 'OFFLINE');
@@ -659,12 +722,13 @@ export default function ArtistMonitoringPage() {
                             <TableCell className="text-right font-mono font-bold">
                               {row.completionPercent.toFixed(0)}%
                             </TableCell>
-                            <TableCell className="pr-4 text-right">
+                            <TableCell className="pr-4 pl-3 text-right sticky right-0 z-10 bg-[#12141a] group-hover:bg-[#1a1d25] min-w-[130px] border-l border-[#262932] shadow-[-4px_0_8px_rgba(0,0,0,0.35)]">
                               <Button
                                 size="sm"
                                 variant="outline"
+                                data-testid={`artist-view-details-${row.userId}`}
                                 onClick={() => setSelectedArtistId(row.userId)}
-                                className="h-7 px-2.5 text-[11px] border-sidebar-border hover:bg-crimson hover:text-white gap-1"
+                                className="h-7 px-2.5 text-[11px] border-sidebar-border hover:bg-crimson hover:text-white gap-1 whitespace-nowrap"
                               >
                                 <Eye className="w-3 h-3" /> View Details
                               </Button>
@@ -673,7 +737,6 @@ export default function ArtistMonitoringPage() {
                         ))}
                       </TableBody>
                     </Table>
-                  </div>
 
                   {/* Pagination Footer */}
                   <div className="flex items-center justify-between px-4 py-3 border-t border-sidebar-border bg-sidebar-accent/20 text-xs text-muted-foreground">
@@ -857,10 +920,14 @@ export default function ArtistMonitoringPage() {
                       {viewMode === 'morning' ? 'Morning Attendance & Workload Check' : 'Evening Productivity & Checkout Summary'}
                     </CardTitle>
                   </CardHeader>
-                  <Table>
-                    <TableHeader className="bg-sidebar-accent/40">
-                      <TableRow className="border-sidebar-border text-[11px] uppercase">
-                        <TableHead>Artist</TableHead>
+                  <Table
+                    containerRef={tableContainerRef}
+                    dataTableScrollId="artist-monitoring-report"
+                    containerClassName="max-h-[64vh]"
+                  >
+                    <TableHeader sticky className="bg-[#1b1e25]">
+                      <TableRow className="border-sidebar-border text-[11px] uppercase hover:bg-transparent">
+                        <TableHead className="sticky left-0 z-30 bg-[#1b1e25] border-r border-[#262932]">Artist</TableHead>
                         <TableHead>Department</TableHead>
                         <TableHead>Attendance Status</TableHead>
                         <TableHead>First Login</TableHead>
@@ -886,8 +953,8 @@ export default function ArtistMonitoringPage() {
                     </TableHeader>
                     <TableBody>
                       {reportData.artists.map((a) => (
-                        <TableRow key={a.userId} className="border-sidebar-border text-xs">
-                          <TableCell>
+                        <TableRow key={a.userId} className="group border-sidebar-border bg-[#12141a] hover:bg-[#1a1d25] text-xs">
+                          <TableCell className="sticky left-0 z-10 bg-[#12141a] group-hover:bg-[#1a1d25] border-r border-[#262932]">
                             <button
                               onClick={() => setSelectedArtistId(a.userId)}
                               className="text-left hover:underline font-bold text-white"

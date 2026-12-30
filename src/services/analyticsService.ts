@@ -27,6 +27,11 @@ export interface AnalyticsKpi {
   reworkTasks: number;
   completedTasks: number;
   overdueTasks: number;
+  totalWorkingHours?: number;
+  totalBreakHours?: number;
+  totalIdleHours?: number;
+  unassociatedBreakHours?: number;
+  unassociatedIdleHours?: number;
 }
 
 export interface TaskStatusDistributionItem {
@@ -55,6 +60,15 @@ export interface ProjectProgressItem {
   totalTasks: number;
   completedTasks: number;
   completionRate: number;
+  breakHours?: number;
+  idleHours?: number;
+}
+
+export interface DepartmentBreakIdleItem {
+  departmentName: string;
+  workingHours: number;
+  breakHours: number;
+  idleHours: number;
 }
 
 export interface BidVsActualItem {
@@ -77,6 +91,9 @@ export interface ArtistWorkloadRow {
   targetBid: number;
   actualBid: number;
   remainingBid: number;
+  workingHours?: number;
+  breakHours?: number;
+  idleHours?: number;
   assigned: number;
   inProgress: number;
   review: number;
@@ -149,6 +166,7 @@ export interface AnalyticsResponse {
   kpis: AnalyticsKpi;
   taskStatusDistribution: TaskStatusDistributionItem[];
   departmentWorkload: DepartmentWorkloadItem[];
+  departmentBreakIdle?: DepartmentBreakIdleItem[];
   projectProgress: ProjectProgressItem[];
   bidVsActual: BidVsActualItem[];
   artistWorkload: {
@@ -169,6 +187,125 @@ export interface PerformanceMetric {
   actualHours: number;
 }
 
+export interface ReviewPerformanceFilterParams {
+  projectId?: string;
+  stageId?: string;
+  artistId?: string;
+  leadId?: string;
+  supervisorId?: string;
+  dateRange?: string;
+  startDate?: string;
+  endDate?: string;
+}
+
+export interface ReviewPerformanceArtistRow {
+  artistId: number;
+  artistName: string;
+  employeeCode?: string | null;
+  isActive?: boolean;
+  departmentName?: string | null;
+  totalAssignedTasks: number;
+  totalSubmittedTasks: number;
+  submissionEvents: number;
+  completedTasks: number;
+  leadKbReceived: number;
+  supKbReceived: number;
+  legacyInternalKbReceived: number;
+  internalKbReceived: number;
+  clientKbReceived: number;
+  rateDenominator: number;
+  internalKbRate: number;
+  clientKbRate: number;
+}
+
+export interface ReviewPerformanceLeadRow {
+  leadId: number;
+  leadName: string;
+  isActive?: boolean;
+  departmentName?: string | null;
+  totalTasksReviewed: number;
+  totalReviews: number;
+  leadKbIssued: number;
+  leadApprovalsToSup: number;
+  leadKbRate: number;
+  repeatedKbRounds: number;
+  breakdown: Array<{
+    projectCode: string;
+    departmentName: string;
+    totalReviews: number;
+    leadApprovalsToSup: number;
+    leadKbIssued: number;
+    leadKbRate: number;
+  }>;
+}
+
+export interface ReviewPerformanceSupervisorRow {
+  supervisorId: number;
+  supervisorName: string;
+  roleName?: string | null;
+  isActive?: boolean;
+  totalReviews: number;
+  supKbIssued: number;
+  internalApprovals: number;
+  supKbRate: number;
+}
+
+export interface ReviewPerformanceEventItem {
+  reworkId: number;
+  taskId: number;
+  taskCode: string;
+  shotId: number;
+  shotCode: string;
+  projectCode?: string | null;
+  departmentName?: string | null;
+  assignmentId?: number | null;
+  artistId?: number | null;
+  artistName?: string | null;
+  reviewerId?: number | null;
+  reviewerName?: string | null;
+  kbSource: string;
+  reworkRound: number;
+  reason?: string | null;
+  reviewerRemarks?: string | null;
+  previousStatus?: string | null;
+  newStatus?: string | null;
+  timestamp?: string | null;
+  isCompleted: boolean;
+}
+
+export interface ReviewPerformanceResponse {
+  success: boolean;
+  filters?: ReviewPerformanceFilterParams;
+  lookups: {
+    projects: Array<{ projectId: number; projectCode: string; projectName: string }>;
+    stages: Array<{ stageId: number; stageName: string }>;
+    artists: Array<{ userId: number; fullName: string }>;
+    leads: Array<{ userId: number; fullName: string }>;
+    supervisors: Array<{ userId: number; fullName: string; roleName?: string }>;
+  };
+  artists: ReviewPerformanceArtistRow[];
+  leads: ReviewPerformanceLeadRow[];
+  supervisors: ReviewPerformanceSupervisorRow[];
+  clientMetrics: {
+    clientSubmissions: number;
+    clientKbEvents: number;
+    finalApprovals: number;
+    pendingClientResponses: number;
+  };
+  trend: Array<{
+    period: string;
+    leadKbCount: number;
+    supKbCount: number;
+    legacyInternalKbCount: number;
+    totalInternalKbCount: number;
+    clientKbCount: number;
+    submittedCount: number;
+    internalApprovalCount: number;
+    internalKbRate: number;
+  }>;
+  events: ReviewPerformanceEventItem[];
+}
+
 export const analyticsService = {
   // Main Real-Data Analytics Endpoint
   getAnalyticsData: async (params?: AnalyticsFilterParams): Promise<AnalyticsResponse | null> => {
@@ -177,6 +314,18 @@ export const analyticsService = {
       return res.data;
     } catch (err) {
       console.error('[analyticsService.getAnalyticsData] Error:', err);
+      return null;
+    }
+  },
+
+  getReviewPerformanceAnalytics: async (
+    params?: ReviewPerformanceFilterParams
+  ): Promise<ReviewPerformanceResponse | null> => {
+    try {
+      const res = await apiClient.get('/reports/review-performance', { params });
+      return res.data;
+    } catch (err) {
+      console.error('[analyticsService.getReviewPerformanceAnalytics] Error:', err);
       return null;
     }
   },

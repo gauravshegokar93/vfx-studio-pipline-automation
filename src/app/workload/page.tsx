@@ -26,6 +26,7 @@ import {
   CheckCircle2
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { formatComplexity, getComplexityBadgeClass } from '@/lib/complexity';
 import {
   Dialog,
   DialogContent,
@@ -586,12 +587,9 @@ export default function WorkloadPage() {
                             <div className="flex items-center gap-2">
                                 <Badge variant="outline" className={cn(
                                   "uppercase text-[10px] font-bold",
-                                  t.complexity?.toLowerCase().includes('hard') ? "text-red-400 border-red-400/30 bg-red-400/10" :
-                                  t.complexity?.toLowerCase().includes('mid') ? "text-yellow-400 border-yellow-400/30 bg-yellow-400/10" :
-                                  t.complexity?.toLowerCase().includes('easy') ? "text-green-400 border-green-400/30 bg-green-400/10" :
-                                  "text-blue-400 border-blue-400/30 bg-blue-400/10"
+                                  getComplexityBadgeClass(t.complexity)
                                 )}>
-                                  {t.complexity || 'UNKNOWN-DB'}
+                                  {formatComplexity(t.complexity)}
                                 </Badge>
                               <Badge className="text-[9px] uppercase bg-blue-500/20 text-blue-400">{t.status}</Badge>
                             </div>

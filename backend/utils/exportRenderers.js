@@ -77,7 +77,7 @@ function writeCsvToStream(stream, { columns, rows, totalRow = null }) {
       const line = columns
         .map((c) => {
           const v = row[c.key];
-          const isNum = c.type === 'number' || c.type === 'int' || c.type === 'pct';
+          const isNum = c.type === 'number' || c.type === 'daily' || c.type === 'int' || c.type === 'pct';
           return escapeCsvCell(v, isNum);
         })
         .join(',');
@@ -90,7 +90,7 @@ function writeCsvToStream(stream, { columns, rows, totalRow = null }) {
     const totLine = columns
       .map((c) => {
         const v = totalRow[c.key];
-        const isNum = c.type === 'number' || c.type === 'int' || c.type === 'pct';
+        const isNum = c.type === 'number' || c.type === 'daily' || c.type === 'int' || c.type === 'pct';
         return escapeCsvCell(v, isNum);
       })
       .join(',');
@@ -176,6 +176,9 @@ async function writeExcelToStream(stream, { title, meta, sheets }) {
         if (colSpec.type === 'number') {
           cell.numFmt = '#,##0.00';
           cell.alignment = { horizontal: 'right', vertical: 'middle' };
+        } else if (colSpec.type === 'daily') {
+          cell.numFmt = '#,##0.##';
+          cell.alignment = { horizontal: 'right', vertical: 'middle' };
         } else if (colSpec.type === 'int') {
           cell.numFmt = '#,##0';
           cell.alignment = { horizontal: 'right', vertical: 'middle' };
@@ -248,6 +251,7 @@ async function writeExcelToStream(stream, { title, meta, sheets }) {
 function formatPdfCellText(val, colSpec) {
   if (val === null || val === undefined || val === '') return '-';
   if (colSpec.type === 'number' && typeof val === 'number') return val.toFixed(2);
+  if (colSpec.type === 'daily' && typeof val === 'number') return String(Math.round((val + Number.EPSILON) * 100) / 100);
   if (colSpec.type === 'int' && typeof val === 'number') return String(Math.round(val));
   if (colSpec.type === 'pct' && typeof val === 'number') return `${val.toFixed(2)}%`;
   return String(val);
@@ -259,7 +263,7 @@ function formatPdfCellText(val, colSpec) {
  */
 function writePdfToStream(stream, { title, meta, columns, rows, totalRow = null, notes = [] }) {
   const doc = new PDFDocument({
-    size: 'A4',
+    size: Array.isArray(columns) && columns.length > 16 ? 'A3' : 'A4',
     layout: 'landscape',
     margins: { top: 36, bottom: 36, left: 28, right: 28 },
     bufferPages: true
@@ -305,7 +309,7 @@ function writePdfToStream(stream, { title, meta, columns, rows, totalRow = null,
     for (let i = 0; i < columns.length; i++) {
       const c = columns[i];
       const w = colWidths[i];
-      const align = c.type === 'number' || c.type === 'int' || c.type === 'pct' ? 'right' : 'left';
+      const align = c.type === 'number' || c.type === 'daily' || c.type === 'int' || c.type === 'pct' ? 'right' : 'left';
       doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(7.5).text(c.header, x + 4, y + 6, {
         width: w - 8,
         align,
@@ -347,7 +351,7 @@ function writePdfToStream(stream, { title, meta, columns, rows, totalRow = null,
       const rawVal = rowObj[c.key];
       const text = formatPdfCellText(rawVal, c);
       const isNeg = c.highlightNegative && typeof rawVal === 'number' && rawVal < 0;
-      const align = c.type === 'number' || c.type === 'int' || c.type === 'pct' ? 'right' : 'left';
+      const align = c.type === 'number' || c.type === 'daily' || c.type === 'int' || c.type === 'pct' ? 'right' : 'left';
 
       if (isNeg) {
         doc.rect(x + 1, curY + 1, w - 2, rowH - 2).fill('#FEE2E2');

@@ -9,7 +9,6 @@ const VALID_TABS: ResourceReportType[] = [
   'resource-utilization',
   'artist-efficiency',
   'shot-utilization',
-  'date-utilization',
   'show-utilization',
   'batch-utilization',
 ];

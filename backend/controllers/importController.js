@@ -95,7 +95,8 @@ exports.revalidateBatch = async (req, res) => {
         res.json({ success: true, data: result });
     } catch (err) {
         console.error('[ImportController] revalidateBatch Error:', err);
-        res.status(500).json({ success: false, message: err.message || 'Internal Server Error' });
+        const statusCode = err.statusCode || 500;
+        res.status(statusCode).json({ success: false, message: err.message || 'Internal Server Error' });
     }
 };
 
@@ -107,7 +108,8 @@ exports.approveBatch = async (req, res) => {
         res.json({ success: true, data: result });
     } catch (err) {
         console.error('[ImportController] approveBatch Error:', err);
-        res.status(400).json({ success: false, message: err.message || 'Failed to approve import batch' });
+        const statusCode = err.statusCode || 400;
+        res.status(statusCode).json({ success: false, message: err.message || 'Failed to approve import batch' });
     }
 };
 
@@ -119,7 +121,43 @@ exports.createBatchTasks = async (req, res) => {
         res.json({ success: true, data: result });
     } catch (err) {
         console.error('[ImportController] createBatchTasks Error:', err);
-        res.status(400).json({ success: false, message: err.message || 'Failed to create tasks for import batch' });
+        const statusCode = err.statusCode || 400;
+        res.status(statusCode).json({ success: false, message: err.message || 'Failed to create tasks for import batch' });
+    }
+};
+
+exports.getBatchCancellationPreview = async (req, res) => {
+    try {
+        const { batchId } = req.params;
+        const result = await importService.getBatchCancellationPreview(batchId);
+        res.json({ success: true, data: result });
+    } catch (err) {
+        console.error('[ImportController] getBatchCancellationPreview Error:', err);
+        const statusCode = err.statusCode || 500;
+        res.status(statusCode).json({ success: false, message: err.message || 'Failed to load cancellation preview' });
+    }
+};
+
+exports.cancelBatch = async (req, res) => {
+    try {
+        const { batchId } = req.params;
+        const userId = req.user ? req.user.userId : null;
+        const { reason } = req.body || {};
+        const result = await importService.cancelBatch(batchId, {
+            userId,
+            reason,
+            ipAddress: req.ip || req.headers['x-forwarded-for'] || null,
+            machineName: req.headers['x-machine-name'] || null
+        });
+        res.json(result);
+    } catch (err) {
+        console.error('[ImportController] cancelBatch Error:', err);
+        const statusCode = err.statusCode || 400;
+        res.status(statusCode).json({
+            success: false,
+            message: err.message || 'Failed to cancel import batch',
+            ...(err.details ? { details: err.details } : {})
+        });
     }
 };
 

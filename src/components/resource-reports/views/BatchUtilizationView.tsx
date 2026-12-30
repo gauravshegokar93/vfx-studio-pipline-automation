@@ -23,8 +23,8 @@ interface Props {
 }
 
 export function BatchUtilizationView({ data, onPageChange, onPageSizeChange }: Props) {
-  const [sortKey, setSortKey] = useState<string>('batchNo');
-  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+  const [sortKey, setSortKey] = useState<string>('projectCode');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
 
   const g = data.grandTotal;
 
@@ -32,7 +32,7 @@ export function BatchUtilizationView({ data, onPageChange, onPageSizeChange }: P
     if (sortKey === key) setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
     else {
       setSortKey(key);
-      setSortDir(['batchNo', 'batchName', 'projectCode', 'department', 'completionStatus'].includes(key) ? 'asc' : 'desc');
+      setSortDir(['projectCode', 'department', 'completionStatus'].includes(key) ? 'asc' : 'desc');
     }
   };
 
@@ -104,53 +104,42 @@ export function BatchUtilizationView({ data, onPageChange, onPageSizeChange }: P
           <span className="text-xs text-muted-foreground">Showing {data.items?.length || 0} batches on this page</span>
         </CardHeader>
         <CardContent>
-          <div className="overflow-x-auto rounded-md border border-sidebar-border/60">
+          <div className="max-h-[64vh] overflow-auto rounded-md border border-sidebar-border/60">
             <table className="w-full text-xs">
-              <thead className="bg-sidebar/90 border-b border-sidebar-border">
+              <thead className="sticky top-0 z-20 bg-[#1b1e25] border-b border-sidebar-border shadow-[0_1px_0_0_#262932]">
                 <tr>
-                  <SortableTh label="Batch No" sortKey="batchNo" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <SortableTh label="Batch Name / Code" sortKey="batchName" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <SortableTh label="Project / Show" sortKey="projectCode" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <SortableTh label="Department" sortKey="department" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <SortableTh label="Artists" sortKey="artist" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <SortableTh label="Shots" sortKey="totalShots" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
-                  <SortableTh label="Tasks (Done/All)" sortKey="completedTasks" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
-                  <SortableTh label="Est. Bid" sortKey="estimatedBid" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
-                  <SortableTh label="Assigned Bid" sortKey="assignedBid" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
-                  <SortableTh label="Utilized Bid" sortKey="utilizedBid" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
-                  <SortableTh label="Remaining Bid" sortKey="remainingBid" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
-                  <SortableTh label="Util %" sortKey="utilizationPct" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
-                  <SortableTh label="Completion" sortKey="completionStatus" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="center" />
+                  <SortableTh label="Project / Show" sortKey="projectCode" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} className="px-2 sticky left-0 z-30 bg-[#1b1e25] border-r border-[#262932]" />
+                  <SortableTh label="Department" sortKey="department" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} className="px-2" />
+                  <SortableTh label="Shots" sortKey="totalShots" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" className="px-2" />
+                  <SortableTh label="Tasks (Done/All)" sortKey="completedTasks" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" className="px-2" />
+                  <SortableTh label="Estimated Bid" sortKey="estimatedBid" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" className="px-2" />
+                  <SortableTh label="Assigned Bid" sortKey="assignedBid" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" className="px-2" />
+                  <SortableTh label="Utilized Bid" sortKey="utilizedBid" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" className="px-2" />
+                  <SortableTh label="Remaining Bid" sortKey="remainingBid" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" className="px-2" />
+                  <SortableTh label="Utilization %" sortKey="utilizationPct" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" className="px-2" />
+                  <SortableTh label="Completion" sortKey="completionStatus" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="center" className="px-2" />
                 </tr>
               </thead>
               <tbody className="divide-y divide-sidebar-border/40">
                 {sortedItems.map((b) => (
-                  <tr key={`${b.importBatchId}-${b.batchCode || 'none'}-${b.projectId}`} className="hover:bg-sidebar/35">
-                    <td className="px-3 py-2.5 font-mono font-semibold text-white">{b.batchNo}</td>
-                    <td className="px-3 py-2.5">
-                      <div className="font-semibold text-white">{b.batchName}</div>
-                      {b.batchCode && <div className="text-[10px] font-mono text-muted-foreground">Code: {b.batchCode}</div>}
-                    </td>
-                    <td className="px-3 py-2.5">
+                  <tr key={`${b.importBatchId}-${b.batchCode || 'none'}-${b.projectId}`} className="group bg-[#12141a] hover:bg-[#1a1d25]">
+                    <td className="px-2 py-2.5 sticky left-0 z-10 bg-[#12141a] group-hover:bg-[#1a1d25] border-r border-[#262932] whitespace-nowrap">
                       <span className="font-mono font-semibold text-zinc-100">{b.projectCode}</span>
                       <span className="text-muted-foreground ml-1 text-[11px]">— {b.projectName}</span>
                     </td>
-                    <td className="px-3 py-2.5 text-zinc-200">{b.department}</td>
-                    <td className="px-3 py-2.5 text-zinc-300 max-w-[200px] truncate" title={b.artist}>
-                      {b.artist}
-                    </td>
-                    <td className="px-3 py-2.5 text-right font-mono">{fmtInt(b.totalShots)}</td>
-                    <td className="px-3 py-2.5 text-right font-mono text-zinc-200">
+                    <td className="px-2 py-2.5 text-zinc-200">{b.department}</td>
+                    <td className="px-2 py-2.5 text-right font-mono tabular-nums">{fmtInt(b.totalShots)}</td>
+                    <td className="px-2 py-2.5 text-right font-mono tabular-nums text-zinc-200 whitespace-nowrap">
                       {b.completedTasks} / {b.totalTasks}
                     </td>
-                    <td className="px-3 py-2.5 text-right font-mono">{fmtNum(b.estimatedBid)}</td>
-                    <td className="px-3 py-2.5 text-right font-mono text-blue-300">{fmtNum(b.assignedBid)}</td>
-                    <td className="px-3 py-2.5 text-right font-mono text-crimson font-semibold">{fmtNum(b.utilizedBid)}</td>
-                    <td className="px-3 py-2.5 text-right">
+                    <td className="px-2 py-2.5 text-right font-mono tabular-nums">{fmtNum(b.estimatedBid)}</td>
+                    <td className="px-2 py-2.5 text-right font-mono tabular-nums text-blue-300">{fmtNum(b.assignedBid)}</td>
+                    <td className="px-2 py-2.5 text-right font-mono tabular-nums text-crimson font-semibold">{fmtNum(b.utilizedBid)}</td>
+                    <td className="px-2 py-2.5 text-right whitespace-nowrap">
                       <RemainingBidCell value={b.remainingBid} />
                     </td>
-                    <td className="px-3 py-2.5 text-right font-mono text-sky-300">{fmtPct(b.utilizationPct)}</td>
-                    <td className="px-3 py-2.5 text-center space-y-1">
+                    <td className="px-2 py-2.5 text-right font-mono tabular-nums text-sky-300">{fmtPct(b.utilizationPct)}</td>
+                    <td className="px-2 py-2.5 text-center space-y-1 whitespace-nowrap">
                       <Badge
                         variant="outline"
                         className={
@@ -174,22 +163,19 @@ export function BatchUtilizationView({ data, onPageChange, onPageSizeChange }: P
               </tbody>
               <tfoot className="bg-sidebar border-t-2 border-crimson/60 font-bold text-white">
                 <tr>
-                  <td className="px-3 py-3 uppercase">GRAND TOTAL</td>
-                  <td className="px-3 py-3 text-muted-foreground">{fmtInt(g.totalBatches)} Batches</td>
-                  <td className="px-3 py-3" />
-                  <td className="px-3 py-3" />
-                  <td className="px-3 py-3" />
-                  <td className="px-3 py-3 text-right font-mono">{fmtInt(g.totalShots)}</td>
-                  <td className="px-3 py-3 text-right font-mono">
+                  <td className="px-2 py-3 uppercase">GRAND TOTAL</td>
+                  <td className="px-2 py-3 text-muted-foreground font-normal">{fmtInt(g.totalBatches)} Batches</td>
+                  <td className="px-2 py-3 text-right font-mono tabular-nums">{fmtInt(g.totalShots)}</td>
+                  <td className="px-2 py-3 text-right font-mono tabular-nums whitespace-nowrap">
                     {fmtInt(g.completedTasks)} / {fmtInt(g.totalTasks)}
                   </td>
-                  <td className="px-3 py-3 text-right font-mono">{fmtNum(g.estimatedBid)}</td>
-                  <td className="px-3 py-3 text-right font-mono text-blue-300">{fmtNum(g.assignedBid)}</td>
-                  <td className="px-3 py-3 text-right font-mono text-crimson">{fmtNum(g.utilizedBid)}</td>
-                  <td className="px-3 py-3 text-right">
+                  <td className="px-2 py-3 text-right font-mono tabular-nums">{fmtNum(g.estimatedBid)}</td>
+                  <td className="px-2 py-3 text-right font-mono tabular-nums text-blue-300">{fmtNum(g.assignedBid)}</td>
+                  <td className="px-2 py-3 text-right font-mono tabular-nums text-crimson">{fmtNum(g.utilizedBid)}</td>
+                  <td className="px-2 py-3 text-right whitespace-nowrap">
                     <RemainingBidCell value={g.remainingBid} />
                   </td>
-                  <td className="px-3 py-3 text-right font-mono text-sky-300">{fmtPct(g.utilizationPct)}</td>
+                  <td className="px-2 py-3 text-right font-mono tabular-nums text-sky-300">{fmtPct(g.utilizationPct)}</td>
                   <td />
                 </tr>
               </tfoot>

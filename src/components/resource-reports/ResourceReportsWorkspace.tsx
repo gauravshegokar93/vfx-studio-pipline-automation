@@ -5,7 +5,6 @@ import { useRouter } from 'next/navigation';
 import {
   BarChart3,
   Briefcase,
-  CalendarDays,
   Clapperboard,
   Gauge,
   Package,
@@ -20,6 +19,8 @@ import { cn } from '@/lib/utils';
 import { useAuth } from '@/context/AuthContext';
 import { useLuminaStore } from '@/lib/store';
 import { getDefaultFilters, resourceReportService } from '@/services/resourceReportService';
+import { replaceUrlQueryParams, readPageRecord, writePageRecord } from '@/lib/page-state';
+import { useScrollRestoration } from '@/hooks/usePersistentPageState';
 import { ResourceReportExportControls } from './ResourceReportExportControls';
 import { ResourceReportFiltersBar } from './ResourceReportFiltersBar';
 import {
@@ -30,14 +31,12 @@ import {
 import { ResourceUtilizationView } from './views/ResourceUtilizationView';
 import { ArtistEfficiencyView } from './views/ArtistEfficiencyView';
 import { ShotUtilizationView } from './views/ShotUtilizationView';
-import { DateUtilizationView } from './views/DateUtilizationView';
 import { ShowUtilizationView } from './views/ShowUtilizationView';
 import { BatchUtilizationView } from './views/BatchUtilizationView';
 import type {
   AnyResourceReportResponse,
   ArtistEfficiencyResponse,
   BatchUtilizationResponse,
-  DateUtilizationResponse,
   ReportScopeLevel,
   ResourceReportFilterOptions,
   ResourceReportFilterState,
@@ -55,8 +54,6 @@ const ALLOWED_REPORT_ROLES = [
   'Department Supervisor',
   'Team Lead',
   'Lead',
-  'Artist',
-  'QC Artist',
 ];
 
 export const REPORT_TABS: Array<{
@@ -75,9 +72,9 @@ export const REPORT_TABS: Array<{
   },
   {
     id: 'artist-efficiency',
-    label: 'Artist Monthly Efficiency',
+    label: 'Artist Efficiency',
     shortLabel: 'Artist Efficiency',
-    description: 'Individual working days, leave balance, earned efficiency %, and capacity utilization %.',
+    description: 'Per-artist working days (Daily), Assigned Bid, Utilized Bid, Remain Bid, Leaves, and Efficiency %.',
     icon: TrendingUp,
   },
   {
@@ -88,17 +85,10 @@ export const REPORT_TABS: Array<{
     icon: Clapperboard,
   },
   {
-    id: 'date-utilization',
-    label: 'Date-wise Utilization',
-    shortLabel: 'Date-wise',
-    description: 'Daily, weekly, and monthly Department × Project pivot matrix & period timeline.',
-    icon: CalendarDays,
-  },
-  {
     id: 'show-utilization',
     label: 'Show-wise Utilization',
     shortLabel: 'Show-wise',
-    description: 'Full hierarchical Show → Department → Artist → Sequence → Shot → Task drill-down.',
+    description: 'Full hierarchical Show → Department → Sequence → Shot → Task drill-down.',
     icon: Briefcase,
   },
   {
@@ -120,15 +110,24 @@ export function ResourceReportsWorkspace({
   usePathRouting = false,
 }: Props) {
   const router = useRouter();
-  const { role: authRole, user: authUser } = useAuth();
+  const { role: authRole, user: authUser, loading: authLoading } = useAuth();
   const { currentUser } = useLuminaStore();
 
   const effectiveRole = (currentUser as any)?.roleName || (authUser as any)?.roleName || authRole || '';
   const userPermissions: string[] =
     (currentUser as any)?.permissions || (authUser as any)?.permissions || [];
+  const isArtistRole = effectiveRole === 'Artist' || effectiveRole === 'QC Artist';
   const isAuthorized =
-    ALLOWED_REPORT_ROLES.includes(effectiveRole) || userPermissions.includes('reports.view');
+    !isArtistRole &&
+    (ALLOWED_REPORT_ROLES.includes(effectiveRole) || userPermissions.includes('reports.view'));
 
+  useEffect(() => {
+    if (!authLoading && isArtistRole) {
+      router.replace('/tasks');
+    }
+  }, [authLoading, isArtistRole, router]);
+
+  const [hydrated, setHydrated] = useState<boolean>(false);
   const [activeReport, setActiveReport] = useState<ResourceReportType>(initialReportType);
   const [draftFilters, setDraftFilters] = useState<ResourceReportFilterState>(() =>
     getDefaultFilters(initialReportType)
@@ -137,7 +136,61 @@ export function ResourceReportsWorkspace({
     getDefaultFilters(initialReportType)
   );
   const [page, setPage] = useState<number>(1);
-  const [pageSize, setPageSize] = useState<number>(50);
+  const [pageSize, setPageSize] = useState<number>(initialReportType === 'artist-efficiency' ? 200 : 50);
+
+  // Hydrate persisted report tab & filters before triggering initial API fetch
+  React.useLayoutEffect(() => {
+    const saved = readPageRecord<{
+      activeReport?: ResourceReportType;
+      draftFilters?: ResourceReportFilterState;
+      appliedFilters?: ResourceReportFilterState;
+      page?: number;
+      pageSize?: number;
+      hasUserDateChoice?: boolean;
+    }>('/resource-reports')?.state;
+
+    let targetReport = initialReportType;
+    if (!usePathRouting && typeof window !== 'undefined') {
+      const spTab = new URLSearchParams(window.location.search).get('tab') as ResourceReportType | null;
+      if (!spTab && saved?.activeReport) {
+        targetReport = saved.activeReport;
+        setActiveReport(targetReport);
+        replaceUrlQueryParams({ tab: targetReport }, { tab: 'resource-utilization' });
+      }
+    }
+
+    if (saved?.appliedFilters) {
+      setAppliedFilters({ ...getDefaultFilters(targetReport), ...saved.appliedFilters });
+    }
+    if (saved?.draftFilters) {
+      setDraftFilters({ ...getDefaultFilters(targetReport), ...saved.draftFilters });
+    }
+    if (typeof saved?.page === 'number' && saved.page > 0) {
+      setPage(saved.page);
+    }
+    if (typeof saved?.pageSize === 'number' && saved.pageSize > 0) {
+      setPageSize(saved.pageSize);
+    }
+    if (typeof saved?.hasUserDateChoice === 'boolean') {
+      hasUserDateChoiceRef.current = saved.hasUserDateChoice;
+    }
+    setHydrated(true);
+  }, [initialReportType, usePathRouting]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    writePageRecord('/resource-reports', (prev) => ({
+      ...prev,
+      state: {
+        activeReport,
+        draftFilters,
+        appliedFilters,
+        page,
+        pageSize,
+        hasUserDateChoice: hasUserDateChoiceRef.current,
+      },
+    }));
+  }, [hydrated, activeReport, draftFilters, appliedFilters, page, pageSize]);
 
   const [filterOptions, setFilterOptions] = useState<ResourceReportFilterOptions | null>(null);
   const [scope, setScope] = useState<ReportScopeLevel>('studio');
@@ -236,8 +289,14 @@ export function ResourceReportsWorkspace({
 
   // Trigger report load on activeReport / appliedFilters / page / pageSize
   useEffect(() => {
+    if (!hydrated) return;
     loadReport(activeReport, appliedFilters, page, pageSize);
-  }, [activeReport, appliedFilters, page, pageSize, loadReport]);
+  }, [hydrated, activeReport, appliedFilters, page, pageSize, loadReport]);
+
+  useScrollRestoration({
+    pageKey: '/resource-reports',
+    isReady: hydrated && !loading && reportData !== null,
+  });
 
   // Abort pending request on unmount
   useEffect(() => {
@@ -268,6 +327,7 @@ export function ResourceReportsWorkspace({
   const handleSelectTab = (nextReport: ResourceReportType) => {
     if (nextReport === activeReport) return;
     setPage(1);
+    setPageSize(nextReport === 'artist-efficiency' ? 200 : 50);
     setActiveReport(nextReport);
 
     // Preserve explicit user date selection; otherwise adopt each report's appropriate default without silently hiding historical shots/shows/batches
@@ -287,9 +347,7 @@ export function ResourceReportsWorkspace({
     if (usePathRouting) {
       router.replace(`/resource-reports/${nextReport}`, { scroll: false });
     } else if (typeof window !== 'undefined') {
-      const url = new URL(window.location.href);
-      url.searchParams.set('tab', nextReport);
-      window.history.replaceState({}, '', url.toString());
+      replaceUrlQueryParams({ tab: nextReport }, { tab: 'resource-utilization' });
     }
   };
 
@@ -312,6 +370,15 @@ export function ResourceReportsWorkspace({
     setAppliedFilters(clean);
   };
 
+  const handleApplyDirectFilterPatch = (patch: Partial<ResourceReportFilterState>) => {
+    setPage(1);
+    setDraftFilters((prev) => {
+      const next = { ...prev, ...patch };
+      setAppliedFilters(next);
+      return next;
+    });
+  };
+
   const handleQuickRemoveChip = (patch: Partial<ResourceReportFilterState>) => {
     setPage(1);
     setDraftFilters((p) => ({ ...p, ...patch }));
@@ -332,13 +399,20 @@ export function ResourceReportsWorkspace({
   const isDataEmpty = (() => {
     if (!reportData) return true;
     if (reportData.reportType === 'resource-utilization') {
-      return reportData.items.length === 0 && reportData.departmentSubtotals.length === 0;
-    }
-    if (reportData.reportType === 'date-utilization') {
-      return reportData.departmentPivot.length === 0 && reportData.items.length === 0;
+      return reportData.rows.length === 0 || reportData.columns.length === 0;
     }
     return reportData.items.length === 0;
   })();
+
+  if (authLoading) {
+    return (
+      <DashboardLayout>
+        <div className="p-8 text-white">
+          <LoadingReportState label="Verifying report access..." />
+        </div>
+      </DashboardLayout>
+    );
+  }
 
   if (!isAuthorized) {
     return (
@@ -346,7 +420,7 @@ export function ResourceReportsWorkspace({
         <div className="p-8 text-white">
           <div className="max-w-xl mx-auto mt-16 rounded-xl border border-red-700/50 bg-red-950/30 p-8 text-center space-y-3">
             <ShieldAlert className="w-10 h-10 text-red-400 mx-auto" />
-            <h1 className="text-xl font-bold">Access Restricted</h1>
+            <h1 className="text-xl font-bold">{isArtistRole ? 'Redirecting to My Workbench...' : 'Access Restricted'}</h1>
             <p className="text-sm text-muted-foreground">
               Your account role ({effectiveRole || 'Unknown'}) does not have permission to view Resource Reports.
             </p>
@@ -407,8 +481,8 @@ export function ResourceReportsWorkspace({
           </div>
         </div>
 
-        {/* 6-Report Switcher Tabs */}
-        <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-2">
+        {/* 5-Report Switcher Tabs */}
+        <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-2">
           {REPORT_TABS.map((tab) => {
             const Icon = tab.icon;
             const active = activeReport === tab.id;
@@ -432,26 +506,42 @@ export function ResourceReportsWorkspace({
           })}
         </div>
 
-        {/* Shared Filter Panel */}
-        <ResourceReportFiltersBar
-          activeReport={activeReport}
-          draftFilters={draftFilters}
-          appliedFilters={appliedFilters}
-          options={filterOptions}
-          scope={scope}
-          authorizedDepartmentId={authorizedDeptId}
-          loading={loading}
-          onDraftChange={handleDraftChange}
-          onApply={handleApplyFilters}
-          onClear={handleClearFilters}
-          onQuickRemoveChip={handleQuickRemoveChip}
-        />
+        {/* Shared Filter Panel (for existing reports; Artist Efficiency has its own dedicated filter bar) */}
+        {activeReport !== 'artist-efficiency' && (
+          <ResourceReportFiltersBar
+            activeReport={activeReport}
+            draftFilters={draftFilters}
+            appliedFilters={appliedFilters}
+            options={filterOptions}
+            scope={scope}
+            authorizedDepartmentId={authorizedDeptId}
+            loading={loading}
+            onDraftChange={handleDraftChange}
+            onApply={handleApplyFilters}
+            onClear={handleClearFilters}
+            onQuickRemoveChip={handleQuickRemoveChip}
+          />
+        )}
 
         {/* Export Error Banner */}
         {exportError && <ReportErrorAlert message={exportError} />}
 
         {/* Report Body */}
-        {loading ? (
+        {activeReport === 'artist-efficiency' ? (
+          <ArtistEfficiencyView
+            data={reportData?.reportType === 'artist-efficiency' ? (reportData as ArtistEfficiencyResponse) : null}
+            loading={loading}
+            error={error}
+            filters={appliedFilters}
+            filterOptions={filterOptions}
+            scope={scope}
+            authorizedDepartmentId={authorizedDeptId}
+            onUpdateFilters={handleApplyDirectFilterPatch}
+            onClearFilters={handleClearFilters}
+            onRetry={() => loadReport(activeReport, appliedFilters, page, pageSize)}
+            onExportError={setExportError}
+          />
+        ) : loading ? (
           <LoadingReportState label={`Generating ${activeTabMeta.label}...`} />
         ) : error ? (
           <ReportErrorAlert
@@ -463,24 +553,10 @@ export function ResourceReportsWorkspace({
         ) : reportData?.reportType === 'resource-utilization' ? (
           <ResourceUtilizationView
             data={reportData as ResourceUtilizationResponse}
-            onPageChange={handlePageChange}
-            onPageSizeChange={handlePageSizeChange}
-          />
-        ) : reportData?.reportType === 'artist-efficiency' ? (
-          <ArtistEfficiencyView
-            data={reportData as ArtistEfficiencyResponse}
-            onPageChange={handlePageChange}
-            onPageSizeChange={handlePageSizeChange}
           />
         ) : reportData?.reportType === 'shot-utilization' ? (
           <ShotUtilizationView
             data={reportData as ShotUtilizationResponse}
-            onPageChange={handlePageChange}
-            onPageSizeChange={handlePageSizeChange}
-          />
-        ) : reportData?.reportType === 'date-utilization' ? (
-          <DateUtilizationView
-            data={reportData as DateUtilizationResponse}
             onPageChange={handlePageChange}
             onPageSizeChange={handlePageSizeChange}
           />

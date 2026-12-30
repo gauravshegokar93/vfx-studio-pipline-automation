@@ -248,7 +248,7 @@ Searchable index of every important file in the SM rolling FX / Lumina VFX Hub p
 |------|---------|----------|--------------|--------------|
 | `docs/db-setup.sql` | Master SQL Server schema script | sql, schema, database, setup | Database | - |
 | `docs/database-schema.sql` | SQL schema (BROKEN - has duplicates) | sql, schema, database, broken | Database | - |
-| `docs/API_DOCUMENTATION.md` | API documentation | api, documentation, endpoints | Documentation | - |
+| `docs/API_DOCUMENTATION.md` | API  documentation| api, documentation, endpoints | Documentation | - |
 | `docs/DATABASE_DOCUMENTATION.md` | Database documentation | database, documentation, er | Documentation | - |
 | `docs/PROJECT_DOCUMENTATION.md` | Technical & business documentation | documentation, technical, business | Documentation | - |
 | `docs/PROJECT_TREE.md` | Project tree structure | documentation, structure, tree | Documentation | - |
@@ -415,12 +415,7 @@ Searchable index of every important file in the SM rolling FX / Lumina VFX Hub p
 
 ### AI Module
 - `src/ai/genkit.ts`
-- `src/ai/dev.ts`
-- `src/ai/flows/automated-shot-task-generation.ts`
-- `src/ai/flows/intelligent-scheduling-assistant.ts`
-- `src/ai/flows/review-feedback-summary-flow.ts`
-- `src/app/scheduling/page.tsx`
-- `src/app/review/page.tsx`
+0
 
 ### Leave Management Module
 - `src/app/leaves/page.tsx`

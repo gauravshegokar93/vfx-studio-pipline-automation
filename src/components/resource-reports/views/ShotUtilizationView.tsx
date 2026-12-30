@@ -59,7 +59,7 @@ export function ShotUtilizationView({ data, onPageChange, onPageSizeChange }: Pr
     <div className="space-y-5">
       <ReportWindowBanner
         scope={data.scope}
-        extraNote="Click any Shot row to inspect individual Task-level Show Bids, Assigned Bid, Utilized Bid, and Artist attribution (multi-artist assignments are never multiplied)."
+        extraNote="Click any Shot row to inspect individual Task-level Show Bids, Assigned Bid, and Utilized Bid (multi-artist assignments are never multiplied)."
       />
 
       {/* KPI Cards */}
@@ -107,16 +107,15 @@ export function ShotUtilizationView({ data, onPageChange, onPageSizeChange }: Pr
           <span className="text-xs text-muted-foreground">Showing {data.items?.length || 0} shots on this page</span>
         </CardHeader>
         <CardContent>
-          <div className="overflow-x-auto rounded-md border border-sidebar-border/60">
+          <div className="max-h-[64vh] overflow-auto rounded-md border border-sidebar-border/60">
             <table className="w-full text-xs">
-              <thead className="bg-sidebar/90 border-b border-sidebar-border">
+              <thead className="sticky top-0 z-20 bg-[#1b1e25] border-b border-sidebar-border shadow-[0_1px_0_0_#262932]">
                 <tr>
                   <th className="w-8 px-2" />
                   <SortableTh label="Project" sortKey="projectCode" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <SortableTh label="Sequence" sortKey="sequenceCode" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <SortableTh label="Shot Code" sortKey="shotCode" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <SortableTh label="Department" sortKey="department" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <SortableTh label="Assigned Artist" sortKey="assignedArtist" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <SortableTh label="Show Bids" sortKey="showBids" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
                   <SortableTh label="Assigned Bid" sortKey="assignedBid" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
                   <SortableTh label="Utilized Bid" sortKey="utilizedBid" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
@@ -141,9 +140,6 @@ export function ShotUtilizationView({ data, onPageChange, onPageSizeChange }: Pr
                           <span className="ml-1.5 text-[10px] text-muted-foreground">({shot.taskCount} tasks)</span>
                         </td>
                         <td className="px-3 py-2.5 text-zinc-200">{shot.department}</td>
-                        <td className="px-3 py-2.5 text-zinc-300 max-w-[220px] truncate" title={shot.assignedArtist}>
-                          {shot.assignedArtist}
-                        </td>
                         <td className="px-3 py-2.5 text-right font-mono text-zinc-200">{fmtNum(shot.showBids)}</td>
                         <td className="px-3 py-2.5 text-right font-mono text-blue-300">{fmtNum(shot.assignedBid)}</td>
                         <td className="px-3 py-2.5 text-right font-mono text-crimson">{fmtNum(shot.utilizedBid)}</td>
@@ -164,7 +160,7 @@ export function ShotUtilizationView({ data, onPageChange, onPageSizeChange }: Pr
                       {/* Task-level Drill-Down */}
                       {isOpen && (
                         <tr className="bg-sidebar/40">
-                          <td colSpan={12} className="px-6 py-3">
+                          <td colSpan={11} className="px-6 py-3">
                             <div className="rounded border border-sidebar-border/60 bg-background/40 overflow-x-auto">
                               <table className="w-full text-[11px]">
                                 <thead className="bg-sidebar/80 text-muted-foreground uppercase border-b border-sidebar-border/50">
@@ -172,7 +168,6 @@ export function ShotUtilizationView({ data, onPageChange, onPageSizeChange }: Pr
                                     <th className="px-3 py-1.5 text-left">Task Code</th>
                                     <th className="px-3 py-1.5 text-left">Task Name</th>
                                     <th className="px-3 py-1.5 text-left">Department</th>
-                                    <th className="px-3 py-1.5 text-left">Assigned Artist</th>
                                     <th className="px-3 py-1.5 text-right">Show Bid</th>
                                     <th className="px-3 py-1.5 text-right">Assigned Bid</th>
                                     <th className="px-3 py-1.5 text-right">Utilized Bid</th>
@@ -187,7 +182,6 @@ export function ShotUtilizationView({ data, onPageChange, onPageSizeChange }: Pr
                                       <td className="px-3 py-1.5 font-mono text-white">{t.taskCode}</td>
                                       <td className="px-3 py-1.5 text-zinc-300">{t.taskName}</td>
                                       <td className="px-3 py-1.5 text-zinc-200">{t.departmentName}</td>
-                                      <td className="px-3 py-1.5 text-zinc-300">{t.assignedArtist}</td>
                                       <td className="px-3 py-1.5 text-right font-mono">{fmtNum(t.showBid)}</td>
                                       <td className="px-3 py-1.5 text-right font-mono text-blue-300">{fmtNum(t.assignedBid)}</td>
                                       <td className="px-3 py-1.5 text-right font-mono text-crimson">{fmtNum(t.utilizedBid)}</td>
@@ -218,7 +212,6 @@ export function ShotUtilizationView({ data, onPageChange, onPageSizeChange }: Pr
                   <td className="px-3 py-3 uppercase">GRAND TOTAL</td>
                   <td className="px-3 py-3">—</td>
                   <td className="px-3 py-3 font-mono">{fmtInt(g.totalShots)} Shots ({fmtInt(g.totalTasks)} Tasks)</td>
-                  <td className="px-3 py-3" />
                   <td className="px-3 py-3" />
                   <td className="px-3 py-3 text-right font-mono">{fmtNum(g.showBids)}</td>
                   <td className="px-3 py-3 text-right font-mono text-blue-300">{fmtNum(g.assignedBid)}</td>

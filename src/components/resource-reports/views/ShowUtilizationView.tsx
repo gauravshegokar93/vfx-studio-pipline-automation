@@ -22,7 +22,7 @@ interface Props {
   onPageSizeChange: (pageSize: number) => void;
 }
 
-type DrillTab = 'departments' | 'artists' | 'sequences' | 'shots';
+type DrillTab = 'departments' | 'sequences' | 'shots';
 
 export function ShowUtilizationView({ data, onPageChange, onPageSizeChange }: Props) {
   const [expandedShows, setExpandedShows] = useState<Record<number, boolean>>({});
@@ -67,47 +67,42 @@ export function ShowUtilizationView({ data, onPageChange, onPageSizeChange }: Pr
       <ReportWindowBanner
         windowMeta={data.window}
         scope={data.scope}
-        rolePopulation={data.rolePopulation}
-        extraNote="Click any Show row to drill down cleanly through: Show → Department → Artist → Sequence → Shot → Task."
+        extraNote="Click any Show row to drill down cleanly through: Show → Department → Sequence → Shot → Task."
       />
 
       {/* KPI Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3">
-        <Card className="bg-card border-sidebar-border p-4">
-          <p className="text-[10px] font-bold uppercase text-muted-foreground">Total Shows</p>
-          <p className="text-2xl font-headline text-white mt-1">{fmtInt(g.totalShows)}</p>
+      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3.5">
+        <Card className="bg-card/90 border-sidebar-border/80 p-4 shadow-md flex flex-col justify-between min-h-[96px]">
+          <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Total Shows</p>
+          <p className="text-2xl font-headline text-white tabular-nums mt-1">{fmtInt(g.totalShows)}</p>
         </Card>
-        <Card className="bg-card border-sidebar-border p-4">
-          <p className="text-[10px] font-bold uppercase text-muted-foreground">Show Bids</p>
-          <p className="text-2xl font-headline text-white mt-1">{fmtNum(g.totalShowBids)}</p>
+        <Card className="bg-card/90 border-sidebar-border/80 p-4 shadow-md flex flex-col justify-between min-h-[96px]">
+          <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Show Bids</p>
+          <p className="text-2xl font-headline text-white tabular-nums mt-1">{fmtNum(g.totalShowBids)}</p>
         </Card>
-        <Card className="bg-card border-sidebar-border p-4">
-          <p className="text-[10px] font-bold uppercase text-blue-400">Assigned Bid</p>
-          <p className="text-2xl font-headline text-blue-400 mt-1">{fmtNum(g.totalAssignedBid)}</p>
+        <Card className="bg-card/90 border-sidebar-border/80 p-4 shadow-md flex flex-col justify-between min-h-[96px]">
+          <p className="text-[10px] font-bold uppercase tracking-wider text-blue-400">Assigned Bid</p>
+          <p className="text-2xl font-headline text-blue-400 tabular-nums mt-1">{fmtNum(g.totalAssignedBid)}</p>
         </Card>
-        <Card className="bg-card border-sidebar-border p-4">
-          <p className="text-[10px] font-bold uppercase text-crimson">Utilized Bid</p>
-          <p className="text-2xl font-headline text-crimson mt-1">{fmtNum(g.totalUtilizedBid)}</p>
+        <Card className="bg-card/90 border-sidebar-border/80 p-4 shadow-md flex flex-col justify-between min-h-[96px]">
+          <p className="text-[10px] font-bold uppercase tracking-wider text-crimson">Utilized Bid</p>
+          <p className="text-2xl font-headline text-crimson tabular-nums mt-1">{fmtNum(g.totalUtilizedBid)}</p>
         </Card>
-        <Card className="bg-card border-sidebar-border p-4">
-          <p className="text-[10px] font-bold uppercase text-emerald-400">Remaining Bid</p>
-          <p className={`text-2xl font-headline mt-1 ${g.totalRemainingBid < 0 ? 'text-red-400' : 'text-emerald-400'}`}>
+        <Card className="bg-card/90 border-sidebar-border/80 p-4 shadow-md flex flex-col justify-between min-h-[96px]">
+          <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-400">Remaining Bid</p>
+          <p className={`text-2xl font-headline tabular-nums mt-1 ${g.totalRemainingBid < 0 ? 'text-red-400' : 'text-emerald-400'}`}>
             {fmtNum(g.totalRemainingBid)}
           </p>
         </Card>
-        <Card className="bg-card border-sidebar-border p-4">
-          <p className="text-[10px] font-bold uppercase text-sky-400">Bid Util %</p>
-          <p className="text-2xl font-headline text-sky-300 mt-1">{fmtPct(g.bidUtilizationPct)}</p>
-        </Card>
-        <Card className="bg-card border-sidebar-border p-4">
-          <p className="text-[10px] font-bold uppercase text-emerald-400">Tasks Done / WIP</p>
-          <p className="text-lg font-headline text-white mt-1">
+        <Card className="bg-card/90 border-sidebar-border/80 p-4 shadow-md flex flex-col justify-between min-h-[96px]">
+          <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-400">Tasks Done / WIP</p>
+          <p className="text-xl font-headline text-white tabular-nums mt-1">
             {fmtInt(g.completedTasksCount)} / {fmtInt(g.wipTasksCount)}
           </p>
         </Card>
-        <Card className="bg-card border-sidebar-border p-4">
-          <p className="text-[10px] font-bold uppercase text-red-400">Over-Util Shots</p>
-          <p className="text-2xl font-headline text-red-400 mt-1">{fmtInt(g.overUtilizedShotsCount)}</p>
+        <Card className="bg-card/90 border-sidebar-border/80 p-4 shadow-md flex flex-col justify-between min-h-[96px]">
+          <p className="text-[10px] font-bold uppercase tracking-wider text-red-400">Over-Util Shots</p>
+          <p className="text-2xl font-headline text-red-400 tabular-nums mt-1">{fmtInt(g.overUtilizedShotsCount)}</p>
         </Card>
       </div>
 
@@ -118,24 +113,22 @@ export function ShowUtilizationView({ data, onPageChange, onPageSizeChange }: Pr
             <Briefcase className="w-4 h-4 text-crimson" />
             <CardTitle className="text-base text-white">Show-wise Resource Utilization &amp; Multi-Level Drill-Down</CardTitle>
           </div>
-          <span className="text-xs text-muted-foreground">Expand a Show row for Dept / Artist / Sequence / Shot / Task hierarchy</span>
+          <span className="text-xs text-muted-foreground">Expand a Show row for Dept / Sequence / Shot / Task hierarchy</span>
         </CardHeader>
         <CardContent>
-          <div className="overflow-x-auto rounded-md border border-sidebar-border/60">
+          <div className="max-h-[64vh] overflow-auto rounded-md border border-sidebar-border/60">
             <table className="w-full text-xs">
-              <thead className="bg-sidebar/90 border-b border-sidebar-border">
+              <thead className="sticky top-0 z-20 bg-[#1b1e25] border-b border-sidebar-border shadow-[0_1px_0_0_#262932]">
                 <tr>
                   <th className="w-8 px-2" />
                   <SortableTh label="Show Code" sortKey="projectCode" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <SortableTh label="Project / Show" sortKey="projectName" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <SortableTh label="Status" sortKey="projectStatus" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <SortableTh label="Artists" sortKey="totalArtistsAssigned" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
                   <SortableTh label="Daily Avail" sortKey="totalDailyAvailabilityBid" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
                   <SortableTh label="Show Bids" sortKey="totalShowBids" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
                   <SortableTh label="Assigned Bid" sortKey="totalAssignedBid" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
                   <SortableTh label="Utilized Bid" sortKey="totalUtilizedBid" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
                   <SortableTh label="Remaining Bid" sortKey="totalRemainingBid" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
-                  <SortableTh label="Util %" sortKey="bidUtilizationPct" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
                   <SortableTh label="Done / WIP" sortKey="completedTasksCount" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
                   <SortableTh label="Over/Under Shots" sortKey="overUtilizedShotsCount" activeSortKey={sortKey} sortDir={sortDir} onSort={handleSort} align="right" />
                 </tr>
@@ -146,10 +139,6 @@ export function ShowUtilizationView({ data, onPageChange, onPageSizeChange }: Pr
                   const tab = activeDrillTab(sh.projectId);
                   const seqFilter = selectedSeqByShow[sh.projectId] ?? null;
                   const deptFilter = selectedDeptByShow[sh.projectId] ?? null;
-
-                  const filteredArtists = deptFilter
-                    ? sh.artistUtilization.filter((a) => a.departmentName === deptFilter)
-                    : sh.artistUtilization;
 
                   const filteredShots = sh.shotUtilization.filter((shot) => {
                     if (seqFilter && shot.sequenceId !== seqFilter) return false;
@@ -170,7 +159,6 @@ export function ShowUtilizationView({ data, onPageChange, onPageSizeChange }: Pr
                             {sh.projectStatus}
                           </Badge>
                         </td>
-                        <td className="px-3 py-2.5 text-right font-mono">{fmtInt(sh.totalArtistsAssigned)}</td>
                         <td className="px-3 py-2.5 text-right font-mono">{fmtNum(sh.totalDailyAvailabilityBid)}</td>
                         <td className="px-3 py-2.5 text-right font-mono">{fmtNum(sh.totalShowBids)}</td>
                         <td className="px-3 py-2.5 text-right font-mono text-blue-300">{fmtNum(sh.totalAssignedBid)}</td>
@@ -178,7 +166,6 @@ export function ShowUtilizationView({ data, onPageChange, onPageSizeChange }: Pr
                         <td className="px-3 py-2.5 text-right">
                           <RemainingBidCell value={sh.totalRemainingBid} />
                         </td>
-                        <td className="px-3 py-2.5 text-right font-mono text-sky-300">{fmtPct(sh.bidUtilizationPct)}</td>
                         <td className="px-3 py-2.5 text-right font-mono text-zinc-200">
                           {sh.completedTasksCount} / {sh.wipTasksCount}
                         </td>
@@ -191,14 +178,13 @@ export function ShowUtilizationView({ data, onPageChange, onPageSizeChange }: Pr
 
                       {isOpen && (
                         <tr className="bg-sidebar/40">
-                          <td colSpan={13} className="px-6 py-4 space-y-3">
+                          <td colSpan={11} className="px-6 py-4 space-y-3">
                             {/* Show Drill-Down Bar */}
                             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-sidebar-border/50 pb-2.5">
                               <div className="inline-flex rounded-md bg-background/60 border border-sidebar-border p-0.5 text-xs">
                                 {(
                                   [
                                     { id: 'departments', label: `Departments (${sh.departmentUtilization.length})` },
-                                    { id: 'artists', label: `Artists (${filteredArtists.length})` },
                                     { id: 'sequences', label: `Sequences (${sh.sequenceUtilization.length})` },
                                     { id: 'shots', label: `Shots & Tasks (${filteredShots.length})` },
                                   ] as Array<{ id: DrillTab; label: string }>
@@ -251,7 +237,7 @@ export function ShowUtilizationView({ data, onPageChange, onPageSizeChange }: Pr
                                 <table className="w-full text-[11px]">
                                   <thead className="bg-sidebar/80 uppercase text-muted-foreground border-b border-sidebar-border/40">
                                     <tr>
-                                      <th className="px-3 py-2 text-left">Department (Click to scope Artists/Shots)</th>
+                                      <th className="px-3 py-2 text-left">Department (Click to scope Shots)</th>
                                       <th className="px-3 py-2 text-right">Show Bids</th>
                                       <th className="px-3 py-2 text-right">Assigned Bid</th>
                                       <th className="px-3 py-2 text-right">Utilized Bid</th>
@@ -267,7 +253,7 @@ export function ShowUtilizationView({ data, onPageChange, onPageSizeChange }: Pr
                                         className="hover:bg-sidebar/30 cursor-pointer"
                                         onClick={() => {
                                           setSelectedDeptByShow((p) => ({ ...p, [sh.projectId]: d.departmentName }));
-                                          setShowTab((p) => ({ ...p, [sh.projectId]: 'artists' }));
+                                          setShowTab((p) => ({ ...p, [sh.projectId]: 'shots' }));
                                         }}
                                       >
                                         <td className="px-3 py-2 font-semibold text-white">{d.departmentName}</td>
@@ -286,47 +272,7 @@ export function ShowUtilizationView({ data, onPageChange, onPageSizeChange }: Pr
                               </div>
                             )}
 
-                            {/* 2. Artists */}
-                            {tab === 'artists' && (
-                              <div className="overflow-x-auto rounded border border-sidebar-border/60 bg-background/40">
-                                <table className="w-full text-[11px]">
-                                  <thead className="bg-sidebar/80 uppercase text-muted-foreground border-b border-sidebar-border/40">
-                                    <tr>
-                                      <th className="px-3 py-2 text-left">Artist</th>
-                                      <th className="px-3 py-2 text-left">Emp Code</th>
-                                      <th className="px-3 py-2 text-left">Department</th>
-                                      <th className="px-3 py-2 text-right">Tasks</th>
-                                      <th className="px-3 py-2 text-right">Daily Avail</th>
-                                      <th className="px-3 py-2 text-right">Assigned Bid</th>
-                                      <th className="px-3 py-2 text-right">Utilized Bid</th>
-                                      <th className="px-3 py-2 text-right">Remaining Bid</th>
-                                      <th className="px-3 py-2 text-center">Status</th>
-                                    </tr>
-                                  </thead>
-                                  <tbody className="divide-y divide-sidebar-border/30">
-                                    {filteredArtists.map((a) => (
-                                      <tr key={a.artistId} className="hover:bg-sidebar/25">
-                                        <td className="px-3 py-2 font-semibold text-white">{a.artistName}</td>
-                                        <td className="px-3 py-2 font-mono text-muted-foreground">{a.employeeCode}</td>
-                                        <td className="px-3 py-2 text-zinc-200">{a.departmentName}</td>
-                                        <td className="px-3 py-2 text-right font-mono">{a.assignedTasksCount}</td>
-                                        <td className="px-3 py-2 text-right font-mono">{fmtNum(a.dailyAvailabilityBid)}</td>
-                                        <td className="px-3 py-2 text-right font-mono text-blue-300">{fmtNum(a.assignedBid)}</td>
-                                        <td className="px-3 py-2 text-right font-mono text-crimson">{fmtNum(a.utilizedBid)}</td>
-                                        <td className="px-3 py-2 text-right">
-                                          <RemainingBidCell value={a.remainingBid} />
-                                        </td>
-                                        <td className="px-3 py-2 text-center">
-                                          <OverUtilIndicator isOverUtilized={a.isOverUtilized} />
-                                        </td>
-                                      </tr>
-                                    ))}
-                                  </tbody>
-                                </table>
-                              </div>
-                            )}
-
-                            {/* 3. Sequences */}
+                            {/* 2. Sequences */}
                             {tab === 'sequences' && (
                               <div className="overflow-x-auto rounded border border-sidebar-border/60 bg-background/40">
                                 <table className="w-full text-[11px]">
@@ -468,14 +414,12 @@ export function ShowUtilizationView({ data, onPageChange, onPageSizeChange }: Pr
                   <td className="px-3 py-3 text-muted-foreground">{fmtInt(g.totalShows)} Shows</td>
                   <td className="px-3 py-3" />
                   <td className="px-3 py-3" />
-                  <td className="px-3 py-3" />
                   <td className="px-3 py-3 text-right font-mono">{fmtNum(g.totalShowBids)}</td>
                   <td className="px-3 py-3 text-right font-mono text-blue-300">{fmtNum(g.totalAssignedBid)}</td>
                   <td className="px-3 py-3 text-right font-mono text-crimson">{fmtNum(g.totalUtilizedBid)}</td>
                   <td className="px-3 py-3 text-right">
                     <RemainingBidCell value={g.totalRemainingBid} />
                   </td>
-                  <td className="px-3 py-3 text-right font-mono text-sky-300">{fmtPct(g.bidUtilizationPct)}</td>
                   <td className="px-3 py-3 text-right font-mono">
                     {fmtInt(g.completedTasksCount)} / {fmtInt(g.wipTasksCount)}
                   </td>

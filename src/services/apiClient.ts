@@ -41,6 +41,11 @@ apiClient.interceptors.request.use((config) => {
     config.headers.Authorization = `Bearer ${token}`;
   }
 
+  if (config.method?.toLowerCase() === 'get') {
+    config.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate';
+    config.headers['Pragma'] = 'no-cache';
+  }
+
   // === DIAGNOSTIC LOGGING (safe — never prints actual token) ===
   const url = config.url || config.baseURL || '?';
   console.log(`[apiClient] ${config.method?.toUpperCase()} ${url} | token-exists: ${!!token} | source: ${tokenSource} | token-length: ${token?.length ?? 0} | auth-header: ${!!config.headers.Authorization}`);

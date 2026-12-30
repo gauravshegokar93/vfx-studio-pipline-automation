@@ -1,6 +1,221 @@
 const { sql, config } = require('../config/db');
 const xlsx = require('xlsx');
 
+const TASK_CODE_MAX_LEN = 30;
+const TASK_NAME_MAX_LEN = 200;
+const TASK_DESCRIPTION_MAX_LEN = 1000;
+
+/**
+ * Derive schema-safe TaskMaster column values from row data without mutating
+ * source ImportBatchRow strings.
+ */
+function buildTaskFieldValues(shotCode, deptName, rawDescription) {
+    let taskCode = `${shotCode}_${deptName}`;
+    if (taskCode.length > TASK_CODE_MAX_LEN) {
+        const suffix = `_${deptName}`;
+        taskCode = `${shotCode.substring(0, TASK_CODE_MAX_LEN - suffix.length)}${suffix}`;
+    }
+    const taskName = `${shotCode} - ${deptName}`.slice(0, TASK_NAME_MAX_LEN);
+    const trimmedDesc = rawDescription ? String(rawDescription).trim() : '';
+    const description = trimmedDesc ? trimmedDesc.slice(0, TASK_DESCRIPTION_MAX_LEN) : null;
+    return { taskCode, taskName, description };
+}
+
+/**
+ * Resolve a guaranteed-unique TaskCode (<= 30 chars) within TaskMaster's unique index,
+ * preserving the standard `${shotCode}_${deptName}` format when no collision exists and
+ * disambiguating deterministically using ShotId when long ShotCodes collide after truncation.
+ */
+async function resolveUniqueTaskCode(transaction, shotId, shotCode, deptName, excludeTaskId = null) {
+    const isTaskCodeAvailable = async (candidate) => {
+        const req = new sql.Request(transaction);
+        req.input('TaskCode', sql.VarChar(TASK_CODE_MAX_LEN), candidate);
+        req.input('ExcludeTaskID', sql.BigInt, excludeTaskId);
+        const res = await req.query(`
+            SELECT TOP 1 TaskID
+            FROM TaskMaster WITH (UPDLOCK, HOLDLOCK)
+            WHERE TaskCode = @TaskCode
+              AND (@ExcludeTaskID IS NULL OR TaskID != @ExcludeTaskID)
+        `);
+        return !res.recordset || res.recordset.length === 0;
+    };
+
+    const { taskCode: baseCandidate } = buildTaskFieldValues(shotCode, deptName, '');
+    if (await isTaskCodeAvailable(baseCandidate)) {
+        return baseCandidate;
+    }
+
+    const disambigSuffix = `_${shotId}_${deptName}`;
+    const maxPrefixLen = Math.max(1, TASK_CODE_MAX_LEN - disambigSuffix.length);
+    const primaryCandidate = `${shotCode.substring(0, maxPrefixLen)}${disambigSuffix}`.slice(0, TASK_CODE_MAX_LEN);
+    if (await isTaskCodeAvailable(primaryCandidate)) {
+        return primaryCandidate;
+    }
+
+    for (let attempt = 2; attempt <= 999; attempt++) {
+        const numberedSuffix = `_${shotId}_${attempt}_${deptName}`;
+        const prefixLen = Math.max(1, TASK_CODE_MAX_LEN - numberedSuffix.length);
+        const candidate = `${shotCode.substring(0, prefixLen)}${numberedSuffix}`.slice(0, TASK_CODE_MAX_LEN);
+        if (await isTaskCodeAvailable(candidate)) {
+            return candidate;
+        }
+    }
+
+    throw new Error(
+        `Unable to generate a unique TaskCode (max ${TASK_CODE_MAX_LEN} chars) for ShotID ${shotId} ("${shotCode}", ${deptName}).`
+    );
+}
+
+function formatShotConflictDetails(records) {
+    return (records || [])
+        .map(m => `ShotId=${m.ShotId} (ProjectId=${m.ProjectId}, SequenceId=${m.SequenceId}, Reel="${m.ReelName || ''}", Sequence="${m.SequenceCode || ''}", ShotCode="${m.ShotCode}")`)
+        .join('; ');
+}
+
+/**
+ * Look up ShotMaster strictly by the business key (ProjectId, Reel/Sequence, ShotCode).
+ * Falls back to default 'R01' / project-wide only when Episode is blank on legacy rows.
+ */
+async function findShotsByBusinessKey(transaction, projectId, episodeName, shotCode) {
+    if (!shotCode) return [];
+    const trimmedEp = episodeName ? String(episodeName).trim() : '';
+
+    if (trimmedEp) {
+        const req = new sql.Request(transaction);
+        req.input('ProjectId', sql.BigInt, projectId);
+        req.input('ShotCode', sql.NVarChar(255), shotCode);
+        req.input('Episode', sql.NVarChar(100), trimmedEp);
+        const res = await req.query(`
+            SELECT s.ShotId, s.SequenceId, s.ShotCode, s.FrameStart, s.FrameEnd, s.Duration,
+                   seq.SequenceCode, seq.SequenceName, r.ReelId, r.ReelName, pm.ProjectId, pm.ProjectCode
+            FROM ShotMaster s WITH (UPDLOCK, HOLDLOCK)
+            INNER JOIN SequenceMaster seq ON s.SequenceId = seq.SequenceId
+            INNER JOIN ReelMaster r ON seq.ReelId = r.ReelId
+            INNER JOIN ProjectMaster pm ON r.ProjectId = pm.ProjectId
+            WHERE pm.ProjectId = @ProjectId
+              AND s.ShotCode = @ShotCode
+              AND (r.ReelName = @Episode OR seq.SequenceCode = @Episode OR seq.SequenceName = @Episode)
+            ORDER BY s.ShotId ASC
+        `);
+        return res.recordset || [];
+    }
+
+    const r01Req = new sql.Request(transaction);
+    r01Req.input('ProjectId', sql.BigInt, projectId);
+    r01Req.input('ShotCode', sql.NVarChar(255), shotCode);
+    const r01Res = await r01Req.query(`
+        SELECT s.ShotId, s.SequenceId, s.ShotCode, s.FrameStart, s.FrameEnd, s.Duration,
+               seq.SequenceCode, seq.SequenceName, r.ReelId, r.ReelName, pm.ProjectId, pm.ProjectCode
+        FROM ShotMaster s WITH (UPDLOCK, HOLDLOCK)
+        INNER JOIN SequenceMaster seq ON s.SequenceId = seq.SequenceId
+        INNER JOIN ReelMaster r ON seq.ReelId = r.ReelId
+        INNER JOIN ProjectMaster pm ON r.ProjectId = pm.ProjectId
+        WHERE pm.ProjectId = @ProjectId
+          AND s.ShotCode = @ShotCode
+          AND (r.ReelName = 'R01' OR seq.SequenceCode = 'R01')
+        ORDER BY s.ShotId ASC
+    `);
+    if (r01Res.recordset && r01Res.recordset.length > 0) {
+        return r01Res.recordset;
+    }
+
+    const fallbackReq = new sql.Request(transaction);
+    fallbackReq.input('ProjectId', sql.BigInt, projectId);
+    fallbackReq.input('ShotCode', sql.NVarChar(255), shotCode);
+    const fallbackRes = await fallbackReq.query(`
+        SELECT s.ShotId, s.SequenceId, s.ShotCode, s.FrameStart, s.FrameEnd, s.Duration,
+               seq.SequenceCode, seq.SequenceName, r.ReelId, r.ReelName, pm.ProjectId, pm.ProjectCode
+        FROM ShotMaster s WITH (UPDLOCK, HOLDLOCK)
+        INNER JOIN SequenceMaster seq ON s.SequenceId = seq.SequenceId
+        INNER JOIN ReelMaster r ON seq.ReelId = r.ReelId
+        INNER JOIN ProjectMaster pm ON r.ProjectId = pm.ProjectId
+        WHERE pm.ProjectId = @ProjectId
+          AND s.ShotCode = @ShotCode
+        ORDER BY s.ShotId ASC
+    `);
+    return fallbackRes.recordset || [];
+}
+
+function createImportError(statusCode, message, details = null) {
+    const err = new Error(message);
+    err.statusCode = statusCode;
+    if (details) err.details = details;
+    return err;
+}
+
+async function acquireBatchAppLock(transaction, batchId) {
+    const lockReq = new sql.Request(transaction);
+    lockReq.input('Resource', sql.NVarChar(255), `ImportBatch:${batchId}`);
+    await lockReq.query(`
+        DECLARE @lockResult INT;
+        EXEC @lockResult = sp_getapplock
+            @Resource = @Resource,
+            @LockMode = 'Exclusive',
+            @LockOwner = 'Transaction',
+            @LockTimeout = 10000;
+        IF @lockResult < 0
+            THROW 51000, 'Another operation is currently modifying this import batch. Please retry.', 1;
+    `);
+}
+
+function getBatchRowDeptSlots(row) {
+    const slots = [];
+    if ((Number(row.RotoBid) || 0) > 0) slots.push({ stageName: 'Roto', bid: Number(row.RotoBid) || 0 });
+    if ((Number(row.PaintBid) || 0) > 0) slots.push({ stageName: 'Paint', bid: Number(row.PaintBid) || 0 });
+    if ((Number(row.CompBid) || 0) > 0) slots.push({ stageName: 'Comp', bid: Number(row.CompBid) || 0 });
+    if ((Number(row.CGBid) || 0) > 0) slots.push({ stageName: 'CG', bid: Number(row.CGBid) || 0 });
+    return slots;
+}
+
+function evaluateRowSetValidation(rows) {
+    const shotSet = new Set();
+    let validRows = 0;
+    let invalidRows = 0;
+    let expectedTaskCount = 0;
+
+    for (const row of rows || []) {
+        const clone = { ...row };
+        const validation = runValidations(clone);
+        const duplicateKey = `${row.Project || ''}_${row.Episode || ''}_${row.ShotName || ''}`;
+        let isValid = validation.status === 'VALID' && row.ValidationStatus === 'VALID';
+        if (duplicateKey !== '__') {
+            if (shotSet.has(duplicateKey)) {
+                isValid = false;
+            } else {
+                shotSet.add(duplicateKey);
+            }
+        }
+        if (isValid) {
+            validRows++;
+            expectedTaskCount += getBatchRowDeptSlots(row).length;
+        } else {
+            invalidRows++;
+        }
+    }
+
+    return {
+        totalRows: (rows || []).length,
+        validRows,
+        invalidRows,
+        expectedTaskCount
+    };
+}
+
+/**
+ * Safely roll back an active/aborted SQL transaction without masking the root
+ * cause error when SQL Server already aborted the transaction.
+ */
+async function safeRollbackAndRethrow(transaction, err, contextLabel) {
+    if (transaction) {
+        try {
+            await transaction.rollback();
+        } catch (rollbackErr) {
+            console.error(`[${contextLabel}] Rollback warning:`, rollbackErr.message);
+        }
+    }
+    throw (err && err.code === 'EABORT' && err.originalError) ? err.originalError : err;
+}
+
 function normalizeHeader(key) {
     if (!key) return '';
     const clean = key.toString().trim().replace(/\*$/, '').trim().toLowerCase();
@@ -43,6 +258,8 @@ function normalizeHeader(key) {
         case 'vendor':
             return 'Vendor';
         case 'complexity':
+        case 'shot complexity':
+        case 'complexity level':
             return 'Complexity';
         case 'roto':
         case 'roto bid':
@@ -324,7 +541,7 @@ function runValidations(row) {
     };
 }
 
-exports.processUpload = async (file, userId, projectId = null) => {
+exports.processUpload = async (file, userId, projectId = null, { pool: externalPool = null } = {}) => {
     const workbook = xlsx.read(file.buffer, { type: 'buffer' });
     const sheetName = workbook.SheetNames[0];
     const sheet = workbook.Sheets[sheetName];
@@ -418,7 +635,7 @@ exports.processUpload = async (file, userId, projectId = null) => {
         throw new Error("Uploaded Excel file contains no valid data rows.");
     }
 
-    const pool = await sql.connect(config);
+    const pool = externalPool || (await sql.connect(config));
     const transaction = new sql.Transaction(pool);
     await transaction.begin();
 
@@ -505,33 +722,480 @@ exports.processUpload = async (file, userId, projectId = null) => {
         };
 
     } catch (err) {
-        await transaction.rollback();
-        throw err;
+        await safeRollbackAndRethrow(transaction, err, 'processUpload');
     }
 };
 
-exports.getBatches = async () => {
-    const pool = await sql.connect(config);
-    const result = await pool.request().query(`
-        SELECT ImportBatchID, BatchNo, BatchName, ImportType, TotalRecords, SuccessRecords, FailedRecords, ImportStatus, StartedOn
+async function buildBatchClassificationContext(executor) {
+    // Run queries sequentially so callers passing a sql.Transaction never queue concurrent requests on a single TDS connection
+    const batchesRes = await new sql.Request(executor).query(`
+        SELECT ImportBatchID, BatchNo, BatchName, ProjectID, ImportType, SourceFileName,
+               TotalRecords, SuccessRecords, FailedRecords, ImportStatus,
+               StartedBy, StartedOn, CompletedOn, Remarks, IsActive, IsDeleted, CreatedDate, ModifiedDate
         FROM ImportBatch
-        ORDER BY StartedOn DESC
+        ORDER BY StartedOn DESC, ImportBatchID DESC
     `);
-    return result.recordset;
+    const rowsRes = await new sql.Request(executor).query(`
+        SELECT BatchRowID, ImportBatchID, RowNumber, Project, Episode, ShotName, ClientShotName,
+               RotoBid, PaintBid, CompBid, CGBid, TotalBid, HeadIn, TailOut, FrameRange,
+               Department, ETA, ValidationStatus, ValidationMessage
+        FROM ImportBatchRow
+        ORDER BY ImportBatchID ASC, RowNumber ASC
+    `);
+    const detailsRes = await new sql.Request(executor).query(`
+        SELECT ibd.ImportBatchID, ibd.RowNumber, ibd.EntityCode, ibd.EntityName, ibd.Remarks,
+               t.TaskID, t.TaskCode, t.TaskName, t.StatusID, t.ShotID, t.CreatedDate,
+               ISNULL(w.StageName, ibd.EntityCode) AS StageName,
+               (SELECT COUNT(*) FROM TaskAssignment ta WHERE ta.TaskID = t.TaskID) AS AssignmentCount,
+               (SELECT COALESCE(SUM(HoursWorked), 0) FROM TimeLog tl WHERE tl.TaskID = t.TaskID) AS LoggedHours
+        FROM ImportBatchDetail ibd
+        INNER JOIN TaskMaster t ON t.TaskID = ibd.ImportedRecordID
+        LEFT JOIN WorkflowStageMaster w ON t.WorkflowStageID = w.StageId
+        WHERE ibd.EntityType = 'TASK'
+          AND (t.IsActive = 1 OR t.IsActive IS NULL)
+          AND (t.IsDeleted = 0 OR t.IsDeleted IS NULL)
+    `);
+    const auditRes = await new sql.Request(executor).query(`
+        SELECT a.AuditLogID, a.RecordID AS ImportBatchID, a.ActionType, a.ChangedBy, a.ChangedDate, a.Remarks,
+               u.FullName AS ChangedByName
+        FROM AuditLog a
+        LEFT JOIN UserMaster u ON a.ChangedBy = u.UserId
+        WHERE a.TableName = 'ImportBatch' AND a.ActionType = 'CANCEL_IMPORT'
+        ORDER BY a.ChangedDate DESC, a.AuditLogID DESC
+    `);
+    const projectsRes = await new sql.Request(executor).query(`SELECT ProjectId, ProjectCode, ProjectName FROM ProjectMaster`);
+    const shotsRes = await new sql.Request(executor).query(`
+        SELECT s.ShotId, s.SequenceId, s.ShotCode, seq.SequenceCode, seq.SequenceName, r.ReelName, pm.ProjectId
+        FROM ShotMaster s
+        INNER JOIN SequenceMaster seq ON s.SequenceId = seq.SequenceId
+        INNER JOIN ReelMaster r ON seq.ReelId = r.ReelId
+        INNER JOIN ProjectMaster pm ON r.ProjectId = pm.ProjectId
+    `);
+    const tasksRes = await new sql.Request(executor).query(`
+        SELECT t.TaskID, t.ShotID, t.TaskCode, t.TaskName, t.StatusID, t.CreatedDate, w.StageName,
+               (SELECT COUNT(*) FROM TaskAssignment ta WHERE ta.TaskID = t.TaskID) AS AssignmentCount,
+               (SELECT COALESCE(SUM(HoursWorked), 0) FROM TimeLog tl WHERE tl.TaskID = t.TaskID) AS LoggedHours
+        FROM TaskMaster t
+        INNER JOIN WorkflowStageMaster w ON t.WorkflowStageID = w.StageId
+        WHERE (t.IsActive = 1 OR t.IsActive IS NULL)
+          AND (t.IsDeleted = 0 OR t.IsDeleted IS NULL)
+    `);
+
+    const rowsByBatch = new Map();
+    for (const r of rowsRes.recordset || []) {
+        const bid = Number(r.ImportBatchID);
+        if (!rowsByBatch.has(bid)) rowsByBatch.set(bid, []);
+        rowsByBatch.get(bid).push(r);
+    }
+
+    const detailTasksByBatch = new Map();
+    for (const d of detailsRes.recordset || []) {
+        const bid = Number(d.ImportBatchID);
+        if (!detailTasksByBatch.has(bid)) detailTasksByBatch.set(bid, []);
+        detailTasksByBatch.get(bid).push(d);
+    }
+
+    const auditByBatch = new Map();
+    for (const a of auditRes.recordset || []) {
+        const bid = Number(a.ImportBatchID);
+        if (!auditByBatch.has(bid)) auditByBatch.set(bid, a);
+    }
+
+    const projLookup = new Map();
+    for (const p of projectsRes.recordset || []) {
+        if (p.ProjectCode) projLookup.set(String(p.ProjectCode).trim().toLowerCase(), Number(p.ProjectId));
+        if (p.ProjectName) projLookup.set(String(p.ProjectName).trim().toLowerCase(), Number(p.ProjectId));
+    }
+
+    const shotsByProjectShotCode = new Map();
+    for (const s of shotsRes.recordset || []) {
+        const key = `${s.ProjectId}|${String(s.ShotCode || '').trim().toLowerCase()}`;
+        if (!shotsByProjectShotCode.has(key)) shotsByProjectShotCode.set(key, []);
+        shotsByProjectShotCode.get(key).push(s);
+    }
+
+    const tasksByShotStage = new Map();
+    for (const t of tasksRes.recordset || []) {
+        const key = `${t.ShotID}|${String(t.StageName || '').trim().toLowerCase()}`;
+        if (!tasksByShotStage.has(key)) tasksByShotStage.set(key, []);
+        tasksByShotStage.get(key).push(t);
+    }
+
+    const resolveShotsForBatchRow = (batchProjectId, row) => {
+        const shotCode = (row.ShotName || row.ClientShotName || '').trim().toLowerCase();
+        if (!shotCode) return [];
+        const pid = batchProjectId || (row.Project ? projLookup.get(String(row.Project).trim().toLowerCase()) : null);
+        if (!pid) return [];
+        const candidates = shotsByProjectShotCode.get(`${pid}|${shotCode}`) || [];
+        const ep = (row.Episode || '').trim().toLowerCase();
+        if (ep) {
+            return candidates.filter((c) =>
+                String(c.ReelName || '').trim().toLowerCase() === ep ||
+                String(c.SequenceCode || '').trim().toLowerCase() === ep ||
+                String(c.SequenceName || '').trim().toLowerCase() === ep
+            );
+        }
+        const r01 = candidates.filter((c) =>
+            String(c.ReelName || '').trim().toLowerCase() === 'r01' ||
+            String(c.SequenceCode || '').trim().toLowerCase() === 'r01'
+        );
+        return r01.length > 0 ? r01 : candidates;
+    };
+
+    // Map shotId|stageName -> Set of approved non-cancelled ImportBatchIDs claiming it
+    const shotStageOwners = new Map();
+    for (const b of batchesRes.recordset || []) {
+        if (String(b.ImportStatus || '').toUpperCase() !== 'APPROVED') continue;
+        const bid = Number(b.ImportBatchID);
+        const bRows = rowsByBatch.get(bid) || [];
+        for (const r of bRows) {
+            const matchedShots = resolveShotsForBatchRow(b.ProjectID ? Number(b.ProjectID) : null, r);
+            if (matchedShots.length !== 1) continue;
+            for (const slot of getBatchRowDeptSlots(r)) {
+                const key = `${matchedShots[0].ShotId}|${slot.stageName.toLowerCase()}`;
+                if (!shotStageOwners.has(key)) shotStageOwners.set(key, new Set());
+                shotStageOwners.get(key).add(bid);
+            }
+        }
+    }
+
+    return {
+        batches: batchesRes.recordset || [],
+        rowsByBatch,
+        detailTasksByBatch,
+        auditByBatch,
+        resolveShotsForBatchRow,
+        tasksByShotStage,
+        shotStageOwners
+    };
+}
+
+function classifySingleBatch(batch, ctx, includeLinkedTasks = false) {
+    const batchId = Number(batch.ImportBatchID);
+    const rows = ctx.rowsByBatch.get(batchId) || [];
+    const rowStats = evaluateRowSetValidation(rows);
+    const rawStatus = String(batch.ImportStatus || '').trim().toUpperCase();
+    const audit = ctx.auditByBatch.get(batchId) || null;
+
+    let cancellationAudit = null;
+    if (audit) {
+        cancellationAudit = {
+            cancelledBy: audit.ChangedBy ? Number(audit.ChangedBy) : null,
+            cancelledByName: audit.ChangedByName || (audit.ChangedBy ? `User #${audit.ChangedBy}` : 'Admin'),
+            cancelledAt: audit.ChangedDate,
+            reason: audit.Remarks || batch.Remarks || ''
+        };
+    } else if (rawStatus === 'CANCELLED' && batch.Remarks) {
+        cancellationAudit = {
+            cancelledBy: null,
+            cancelledByName: 'Admin',
+            cancelledAt: batch.ModifiedDate || null,
+            reason: batch.Remarks
+        };
+    }
+
+    if (rawStatus === 'CANCELLED') {
+        return {
+            importBatchId: batchId,
+            effectiveStatus: 'CANCELLED',
+            isCancellable: false,
+            requiresManualReview: false,
+            totalRows: rowStats.totalRows,
+            validRows: rowStats.validRows,
+            invalidRows: rowStats.invalidRows,
+            expectedTaskCount: rowStats.expectedTaskCount,
+            createdTaskCount: 0,
+            uncreatedTaskCount: rowStats.expectedTaskCount,
+            ownershipMode: 'CANCELLED',
+            ownershipReason: 'This import batch has already been cancelled.',
+            blockReason: 'Import batch is already CANCELLED.',
+            cancellationAudit,
+            linkedTasks: []
+        };
+    }
+
+    if (rawStatus === 'STAGED' || rawStatus === 'PENDING' || rawStatus === 'VALIDATION_FAILED') {
+        const effectiveStatus = (rowStats.totalRows === 0 || rowStats.invalidRows > 0)
+            ? 'VALIDATION_FAILED'
+            : 'STAGED';
+        return {
+            importBatchId: batchId,
+            effectiveStatus,
+            isCancellable: true,
+            requiresManualReview: false,
+            totalRows: rowStats.totalRows,
+            validRows: rowStats.validRows,
+            invalidRows: rowStats.invalidRows,
+            expectedTaskCount: rowStats.expectedTaskCount,
+            createdTaskCount: 0,
+            uncreatedTaskCount: rowStats.expectedTaskCount,
+            ownershipMode: 'PRE_APPROVAL',
+            ownershipReason: 'Batch has not been approved; zero tasks were created by this import.',
+            blockReason: null,
+            cancellationAudit: null,
+            linkedTasks: []
+        };
+    }
+
+    if (rawStatus === 'APPROVED') {
+        // 1. Prefer exact ImportBatchDetail TaskID mapping
+        const detailTasks = ctx.detailTasksByBatch.get(batchId) || [];
+        const uniqueDetailMap = new Map();
+        for (const dt of detailTasks) {
+            uniqueDetailMap.set(Number(dt.TaskID), {
+                taskId: Number(dt.TaskID),
+                taskCode: dt.TaskCode,
+                taskName: dt.TaskName,
+                stageName: dt.StageName,
+                statusId: Number(dt.StatusID || 1),
+                assignmentCount: Number(dt.AssignmentCount || 0),
+                loggedHours: Number(dt.LoggedHours || 0),
+                ownershipSource: 'ImportBatchDetail'
+            });
+        }
+
+        if (uniqueDetailMap.size > 0) {
+            const linkedTasks = Array.from(uniqueDetailMap.values());
+            const createdTaskCount = linkedTasks.length;
+            const uncreatedTaskCount = Math.max(0, rowStats.expectedTaskCount - createdTaskCount);
+            const effectiveStatus = createdTaskCount < rowStats.expectedTaskCount ? 'PARTIALLY_CREATED' : 'TASKS_CREATED';
+            return {
+                importBatchId: batchId,
+                effectiveStatus,
+                isCancellable: false,
+                requiresManualReview: true,
+                totalRows: rowStats.totalRows,
+                validRows: rowStats.validRows,
+                invalidRows: rowStats.invalidRows,
+                expectedTaskCount: rowStats.expectedTaskCount,
+                createdTaskCount,
+                uncreatedTaskCount,
+                ownershipMode: 'DETAIL_TRACKED',
+                ownershipReason: `${createdTaskCount} active production task(s) are directly linked via ImportBatchDetail.`,
+                blockReason: effectiveStatus === 'PARTIALLY_CREATED'
+                    ? `Cannot cancel batch: ${createdTaskCount} production task(s) already created and ${uncreatedTaskCount} uncreated task(s) remain. Manual investigation is required.`
+                    : `Cannot cancel batch: ${createdTaskCount} production task(s) already exist. Use the controlled reversal investigation workflow.`,
+                cancellationAudit: null,
+                linkedTasks: includeLinkedTasks ? linkedTasks : []
+            };
+        }
+
+        // 2. Historical / Pre-Detail APPROVED batch: never assume ownership from ShotCode/TaskCode alone
+        if (rowStats.totalRows === 0 || !batch.ProjectID) {
+            return {
+                importBatchId: batchId,
+                effectiveStatus: 'NEEDS_REVIEW',
+                isCancellable: false,
+                requiresManualReview: true,
+                totalRows: rowStats.totalRows,
+                validRows: rowStats.validRows,
+                invalidRows: rowStats.invalidRows,
+                expectedTaskCount: rowStats.expectedTaskCount,
+                createdTaskCount: 0,
+                uncreatedTaskCount: rowStats.expectedTaskCount,
+                ownershipMode: 'AMBIGUOUS',
+                ownershipReason: 'Approved batch lacks ProjectID or row records; task ownership cannot be reliably established.',
+                blockReason: 'Cannot cancel batch automatically: historical batch lacks verifiable Project/row ownership metadata (NEEDS_REVIEW).',
+                cancellationAudit: null,
+                linkedTasks: []
+            };
+        }
+
+        let hasAmbiguity = false;
+        let sharedBatchOverlap = false;
+        let preExistingTask = false;
+        const matchedTaskMap = new Map();
+        const batchStartMs = batch.StartedOn ? new Date(batch.StartedOn).getTime() : null;
+
+        for (const r of rows) {
+            if (r.ValidationStatus !== 'VALID') continue;
+            const slots = getBatchRowDeptSlots(r);
+            if (slots.length === 0) continue;
+
+            const shots = ctx.resolveShotsForBatchRow(Number(batch.ProjectID), r);
+            if (shots.length > 1) {
+                hasAmbiguity = true;
+                continue;
+            }
+            if (shots.length === 0) {
+                continue;
+            }
+
+            const shotId = shots[0].ShotId;
+            for (const slot of slots) {
+                const ownerKey = `${shotId}|${slot.stageName.toLowerCase()}`;
+                const owners = ctx.shotStageOwners.get(ownerKey);
+                if (owners && owners.size > 1) {
+                    sharedBatchOverlap = true;
+                }
+                const foundTasks = ctx.tasksByShotStage.get(ownerKey) || [];
+                for (const t of foundTasks) {
+                    const tCreatedMs = t.CreatedDate ? new Date(t.CreatedDate).getTime() : null;
+                    if (batchStartMs && tCreatedMs && tCreatedMs < (batchStartMs - 60000)) {
+                        preExistingTask = true;
+                    }
+                    matchedTaskMap.set(Number(t.TaskID), {
+                        taskId: Number(t.TaskID),
+                        taskCode: t.TaskCode,
+                        taskName: t.TaskName,
+                        stageName: t.StageName,
+                        statusId: Number(t.StatusID || 1),
+                        assignmentCount: Number(t.AssignmentCount || 0),
+                        loggedHours: Number(t.LoggedHours || 0),
+                        ownershipSource: 'HistoricalHierarchyMatch'
+                    });
+                }
+            }
+        }
+
+        const matchedTasks = Array.from(matchedTaskMap.values());
+        if (hasAmbiguity || sharedBatchOverlap || preExistingTask) {
+            const reasons = [];
+            if (hasAmbiguity) reasons.push('multiple ShotMaster matches');
+            if (sharedBatchOverlap) reasons.push('multiple approved batches share the same shot/department');
+            if (preExistingTask) reasons.push('matching tasks predate this batch import');
+            return {
+                importBatchId: batchId,
+                effectiveStatus: 'NEEDS_REVIEW',
+                isCancellable: false,
+                requiresManualReview: true,
+                totalRows: rowStats.totalRows,
+                validRows: rowStats.validRows,
+                invalidRows: rowStats.invalidRows,
+                expectedTaskCount: rowStats.expectedTaskCount,
+                createdTaskCount: matchedTasks.length,
+                uncreatedTaskCount: Math.max(0, rowStats.expectedTaskCount - matchedTasks.length),
+                ownershipMode: 'AMBIGUOUS',
+                ownershipReason: `Ambiguous historical task ownership (${reasons.join('; ')}); blocked for manual review.`,
+                blockReason: `Cannot cancel batch: historical task ownership is ambiguous (${reasons.join('; ')}). Manual investigation is required.`,
+                cancellationAudit: null,
+                linkedTasks: includeLinkedTasks ? matchedTasks : []
+            };
+        }
+
+        if (matchedTasks.length === 0) {
+            return {
+                importBatchId: batchId,
+                effectiveStatus: 'APPROVED',
+                isCancellable: true,
+                requiresManualReview: false,
+                totalRows: rowStats.totalRows,
+                validRows: rowStats.validRows,
+                invalidRows: rowStats.invalidRows,
+                expectedTaskCount: rowStats.expectedTaskCount,
+                createdTaskCount: 0,
+                uncreatedTaskCount: rowStats.expectedTaskCount,
+                ownershipMode: 'VERIFIED_ZERO_TASKS',
+                ownershipReason: 'Approved batch with zero matching production tasks verified.',
+                blockReason: null,
+                cancellationAudit: null,
+                linkedTasks: []
+            };
+        }
+
+        const createdTaskCount = matchedTasks.length;
+        const uncreatedTaskCount = Math.max(0, rowStats.expectedTaskCount - createdTaskCount);
+        const effectiveStatus = createdTaskCount < rowStats.expectedTaskCount ? 'PARTIALLY_CREATED' : 'TASKS_CREATED';
+        return {
+            importBatchId: batchId,
+            effectiveStatus,
+            isCancellable: false,
+            requiresManualReview: true,
+            totalRows: rowStats.totalRows,
+            validRows: rowStats.validRows,
+            invalidRows: rowStats.invalidRows,
+            expectedTaskCount: rowStats.expectedTaskCount,
+            createdTaskCount,
+            uncreatedTaskCount,
+            ownershipMode: 'HISTORICAL_DETERMINISTIC',
+            ownershipReason: `${createdTaskCount} production task(s) exist for this batch.`,
+            blockReason: effectiveStatus === 'PARTIALLY_CREATED'
+                ? `Cannot cancel batch: ${createdTaskCount} production task(s) created and ${uncreatedTaskCount} uncreated task(s) remain. Manual investigation is required.`
+                : `Cannot cancel batch: ${createdTaskCount} production task(s) already exist. Use the controlled reversal investigation workflow.`,
+            cancellationAudit: null,
+            linkedTasks: includeLinkedTasks ? matchedTasks : []
+        };
+    }
+
+    return {
+        importBatchId: batchId,
+        effectiveStatus: 'NEEDS_REVIEW',
+        isCancellable: false,
+        requiresManualReview: true,
+        totalRows: rowStats.totalRows,
+        validRows: rowStats.validRows,
+        invalidRows: rowStats.invalidRows,
+        expectedTaskCount: rowStats.expectedTaskCount,
+        createdTaskCount: 0,
+        uncreatedTaskCount: rowStats.expectedTaskCount,
+        ownershipMode: 'UNKNOWN_STATUS',
+        ownershipReason: `Unrecognized batch status '${batch.ImportStatus}'.`,
+        blockReason: `Cannot cancel batch in unrecognized status '${batch.ImportStatus}'.`,
+        cancellationAudit: null,
+        linkedTasks: []
+    };
+}
+
+exports.getBatches = async ({ pool: externalPool = null } = {}) => {
+    const pool = externalPool || (await sql.connect(config));
+    const ctx = await buildBatchClassificationContext(pool);
+
+    return ctx.batches.map((b) => {
+        const cls = classifySingleBatch(b, ctx, false);
+        return {
+            ImportBatchID: Number(b.ImportBatchID),
+            BatchNo: b.BatchNo,
+            BatchName: b.BatchName,
+            SourceFileName: b.SourceFileName || b.BatchName,
+            ImportType: b.ImportType,
+            ProjectID: b.ProjectID ? Number(b.ProjectID) : null,
+            TotalRecords: cls.totalRows || Number(b.TotalRecords || 0),
+            SuccessRecords: cls.validRows,
+            FailedRecords: cls.invalidRows,
+            ImportStatus: b.ImportStatus,
+            EffectiveStatus: cls.effectiveStatus,
+            ExpectedTaskCount: cls.expectedTaskCount,
+            CreatedTaskCount: cls.createdTaskCount,
+            UncreatedTaskCount: cls.uncreatedTaskCount,
+            IsCancellable: cls.isCancellable,
+            RequiresManualReview: cls.requiresManualReview,
+            OwnershipReason: cls.ownershipReason,
+            IsActive: b.IsActive !== false && b.IsActive !== 0,
+            StartedOn: b.StartedOn,
+            ModifiedDate: b.ModifiedDate,
+            Remarks: b.Remarks,
+            CancellationAudit: cls.cancellationAudit
+        };
+    });
 };
 
-exports.getBatchDetails = async (batchId) => {
-    const pool = await sql.connect(config);
-    const result = await pool.request()
-        .input('BatchID', sql.BigInt, batchId)
-        .query(`
-            SELECT * FROM ImportBatch WHERE ImportBatchID = @BatchID
-        `);
-    return result.recordset[0];
+exports.getBatchDetails = async (batchId, { pool: externalPool = null } = {}) => {
+    const pool = externalPool || (await sql.connect(config));
+    const ctx = await buildBatchClassificationContext(pool);
+    const batch = ctx.batches.find((b) => Number(b.ImportBatchID) === Number(batchId));
+    if (!batch) return null;
+    const cls = classifySingleBatch(batch, ctx, true);
+    return {
+        ...batch,
+        EffectiveStatus: cls.effectiveStatus,
+        ActualTotalRows: cls.totalRows,
+        ActualValidRows: cls.validRows,
+        ActualInvalidRows: cls.invalidRows,
+        ExpectedTaskCount: cls.expectedTaskCount,
+        CreatedTaskCount: cls.createdTaskCount,
+        UncreatedTaskCount: cls.uncreatedTaskCount,
+        IsCancellable: cls.isCancellable,
+        RequiresManualReview: cls.requiresManualReview,
+        OwnershipMode: cls.ownershipMode,
+        OwnershipReason: cls.ownershipReason,
+        BlockReason: cls.blockReason,
+        CancellationAudit: cls.cancellationAudit,
+        LinkedTasks: cls.linkedTasks
+    };
 };
 
-exports.getBatchRows = async (batchId) => {
-    const pool = await sql.connect(config);
+exports.getBatchRows = async (batchId, { pool: externalPool = null } = {}) => {
+    const pool = externalPool || (await sql.connect(config));
     const result = await pool.request()
         .input('BatchID', sql.BigInt, batchId)
         .query(`
@@ -540,8 +1204,8 @@ exports.getBatchRows = async (batchId) => {
     return result.recordset;
 };
 
-exports.updateRow = async (rowId, updates) => {
-    const pool = await sql.connect(config);
+exports.updateRow = async (rowId, updates, { pool: externalPool = null } = {}) => {
+    const pool = externalPool || (await sql.connect(config));
     const transaction = new sql.Transaction(pool);
     await transaction.begin();
 
@@ -559,13 +1223,25 @@ exports.updateRow = async (rowId, updates) => {
         }
         const currentRow = currentRowRes.recordset[0];
 
+        await acquireBatchAppLock(transaction, currentRow.ImportBatchID);
+        const batchStateRes = await new sql.Request(transaction)
+            .input('LockBatchID', sql.BigInt, currentRow.ImportBatchID)
+            .query(`SELECT ImportBatchID, BatchNo, ImportStatus FROM ImportBatch WITH (UPDLOCK, HOLDLOCK) WHERE ImportBatchID = @LockBatchID`);
+        if (batchStateRes.recordset?.[0]?.ImportStatus === 'CANCELLED') {
+            throw createImportError(409, `Cannot modify rows belonging to CANCELLED ImportBatch ${batchStateRes.recordset[0].BatchNo}.`);
+        }
+
         // 2. Compute merged values and recalculate dependent fields
         const safeVal = (newVal, oldVal) => (newVal !== undefined ? newVal : oldVal);
 
         const project = safeVal(updates.Project, currentRow.Project);
         const episode = safeVal(updates.Episode, currentRow.Episode);
         const shotName = safeVal(updates.ShotName, currentRow.ShotName);
-        const clientShotName = safeVal(updates.ClientShotName, currentRow.ClientShotName || shotName);
+        const shotNameChanged = updates.ShotName !== undefined &&
+            String(updates.ShotName || '').trim() !== String(currentRow.ShotName || '').trim();
+        const clientShotName = (shotNameChanged && (updates.ClientShotName === undefined || updates.ClientShotName === currentRow.ClientShotName))
+            ? shotName
+            : safeVal(updates.ClientShotName, currentRow.ClientShotName || shotName);
         const batch = safeVal(updates.Batch, currentRow.Batch);
         const department = safeVal(updates.Department, currentRow.Department);
         const sow = safeVal(updates.SOW, currentRow.SOW);
@@ -761,43 +1437,73 @@ exports.updateRow = async (rowId, updates) => {
             WHERE BatchRowID = @RowID
         `);
 
-        // 5. Resolve existing shot strictly via Project -> Reel -> Sequence -> Shot Hierarchy (Checks 1, 2)
+        // 5. Resolve existing shot strictly via Project -> Reel/Sequence -> ShotCode business key (Checks 1, 2)
         const oldShotCode = (currentRow.ShotName || currentRow.ClientShotName || '').trim();
         const newShotCode = (shotName || clientShotName || oldShotCode).trim();
+        const oldEpisode = (currentRow.Episode || '').trim();
+        const newEpisode = (episode || '').trim();
         const duration = (headIn !== null && tailOut !== null && !isNaN(headIn) && !isNaN(tailOut)) ? (tailOut - headIn + 1) : null;
         const description = (sow || notes || '').trim();
         const dueDate = finalEta;
 
-        const shotReq = new sql.Request(transaction);
-        shotReq.input('ProjectId', sql.BigInt, resolvedProjectId);
-        shotReq.input('OldShotCode', sql.NVarChar(255), oldShotCode);
-        shotReq.input('NewShotCode', sql.NVarChar(255), newShotCode);
-        const shotRes = await shotReq.query(`
-            SELECT s.ShotId, s.SequenceId, s.ShotCode, s.FrameStart, s.FrameEnd, s.Duration,
-                   seq.SequenceCode, r.ReelId, r.ReelName, pm.ProjectId
-            FROM ShotMaster s WITH (UPDLOCK, HOLDLOCK)
-            INNER JOIN SequenceMaster seq ON s.SequenceId = seq.SequenceId
-            INNER JOIN ReelMaster r ON seq.ReelId = r.ReelId
-            INNER JOIN ProjectMaster pm ON r.ProjectId = pm.ProjectId
-            WHERE pm.ProjectId = @ProjectId
-              AND (s.ShotCode = @OldShotCode OR s.ShotCode = @NewShotCode)
-        `);
-
         let shotId = null;
         let sequenceId = null;
+        let matchedShot = null;
 
-        if (shotRes.recordset && shotRes.recordset.length > 0) {
-            if (shotRes.recordset.length > 1) {
+        if (newShotCode === oldShotCode) {
+            const matches = await findShotsByBusinessKey(transaction, resolvedProjectId, oldEpisode, oldShotCode);
+            if (matches.length > 1) {
                 const err = new Error(
-                    `Ambiguous shot match: Found ${shotRes.recordset.length} matching shots for "${newShotCode}" ` +
-                    `in Project "${resolvedProjectCode}". Duplicate shots detected; update halted.`
+                    `Ambiguous shot match: Found ${matches.length} matching shots for "${oldShotCode}" ` +
+                    `in Project "${resolvedProjectCode}"${oldEpisode ? ` (Reel/Sequence "${oldEpisode}")` : ''}: ` +
+                    `${formatShotConflictDetails(matches)}. Duplicate shots detected; update halted.`
+                );
+                err.statusCode = 400;
+                throw err;
+            }
+            if (matches.length === 1) {
+                matchedShot = matches[0];
+            }
+        } else {
+            const oldMatches = await findShotsByBusinessKey(transaction, resolvedProjectId, oldEpisode, oldShotCode);
+            if (oldMatches.length > 1) {
+                const err = new Error(
+                    `Ambiguous source shot match: Found ${oldMatches.length} matching shots for "${oldShotCode}" ` +
+                    `in Project "${resolvedProjectCode}"${oldEpisode ? ` (Reel/Sequence "${oldEpisode}")` : ''}: ` +
+                    `${formatShotConflictDetails(oldMatches)}. Duplicate shots detected; update halted.`
                 );
                 err.statusCode = 400;
                 throw err;
             }
 
-            shotId = shotRes.recordset[0].ShotId;
-            sequenceId = shotRes.recordset[0].SequenceId;
+            const targetEpForNew = newEpisode || oldEpisode;
+            const newMatches = await findShotsByBusinessKey(transaction, resolvedProjectId, targetEpForNew, newShotCode);
+            if (newMatches.length > 1) {
+                const err = new Error(
+                    `Ambiguous target shot match: Found ${newMatches.length} matching shots for "${newShotCode}" ` +
+                    `in Project "${resolvedProjectCode}"${targetEpForNew ? ` (Reel/Sequence "${targetEpForNew}")` : ''}: ` +
+                    `${formatShotConflictDetails(newMatches)}. Duplicate shots detected; update halted.`
+                );
+                err.statusCode = 400;
+                throw err;
+            }
+
+            if (oldMatches.length === 1 && newMatches.length === 1 && String(oldMatches[0].ShotId) !== String(newMatches[0].ShotId)) {
+                const err = new Error(
+                    `Shot rename conflict in Project "${resolvedProjectCode}": Cannot rename "${oldShotCode}" ` +
+                    `[${formatShotConflictDetails(oldMatches)}] to "${newShotCode}" because another shot already exists ` +
+                    `with that name [${formatShotConflictDetails(newMatches)}]. Update halted.`
+                );
+                err.statusCode = 400;
+                throw err;
+            }
+
+            matchedShot = oldMatches[0] || newMatches[0] || null;
+        }
+
+        if (matchedShot) {
+            shotId = matchedShot.ShotId;
+            sequenceId = matchedShot.SequenceId;
 
             // In-place update of ShotMaster
             const updateShotReq = new sql.Request(transaction);
@@ -846,9 +1552,32 @@ exports.updateRow = async (rowId, updates) => {
                     `);
 
                     if (findReelRes.recordset && findReelRes.recordset.length > 0 && findReelRes.recordset[0].SequenceId) {
+                        const targetSeqId = findReelRes.recordset[0].SequenceId;
+                        const conflictCheckReq = new sql.Request(transaction);
+                        conflictCheckReq.input('TargetSequenceId', sql.BigInt, targetSeqId);
+                        conflictCheckReq.input('ShotCode', sql.NVarChar(255), newShotCode);
+                        conflictCheckReq.input('CurrentShotId', sql.BigInt, shotId);
+                        const conflictRes = await conflictCheckReq.query(`
+                            SELECT s.ShotId, s.SequenceId, s.ShotCode, seq.SequenceCode, r.ReelName, r.ProjectId
+                            FROM ShotMaster s WITH (UPDLOCK, HOLDLOCK)
+                            INNER JOIN SequenceMaster seq ON s.SequenceId = seq.SequenceId
+                            INNER JOIN ReelMaster r ON seq.ReelId = r.ReelId
+                            WHERE s.SequenceId = @TargetSequenceId
+                              AND s.ShotCode = @ShotCode
+                              AND s.ShotId != @CurrentShotId
+                        `);
+                        if (conflictRes.recordset && conflictRes.recordset.length > 0) {
+                            const err = new Error(
+                                `Reel/Sequence conflict in Project "${resolvedProjectCode}": Shot "${newShotCode}" already exists ` +
+                                `in target Reel/Sequence "${reelName}" [${formatShotConflictDetails(conflictRes.recordset)}]. Update halted.`
+                            );
+                            err.statusCode = 400;
+                            throw err;
+                        }
+
                         const updateShotSeqReq = new sql.Request(transaction);
                         updateShotSeqReq.input('ShotId', sql.BigInt, shotId);
-                        updateShotSeqReq.input('SequenceId', sql.BigInt, findReelRes.recordset[0].SequenceId);
+                        updateShotSeqReq.input('SequenceId', sql.BigInt, targetSeqId);
                         await updateShotSeqReq.query(`
                             UPDATE ShotMaster
                             SET SequenceId = @SequenceId
@@ -921,21 +1650,21 @@ exports.updateRow = async (rowId, updates) => {
                 }
 
                 let taskId;
-                let taskCode = `${newShotCode}_${item.name}`;
-                if (taskCode.length > 30) {
-                    const suffix = `_${item.name}`;
-                    taskCode = `${newShotCode.substring(0, 30 - suffix.length)}${suffix}`;
-                }
-                const taskName = `${newShotCode} - ${item.name}`;
+                const { taskName, description: safeDescription } = buildTaskFieldValues(newShotCode, item.name, description);
 
                 if (taskCheckRes.recordset && taskCheckRes.recordset.length === 1) {
                     const existingTask = taskCheckRes.recordset[0];
                     taskId = existingTask.TaskID;
+                    const resolvedTaskCode = (newShotCode !== oldShotCode || !existingTask.TaskCode)
+                        ? await resolveUniqueTaskCode(transaction, shotId, newShotCode, item.name, taskId)
+                        : existingTask.TaskCode;
                     const currentEstHours = Number(existingTask.EstimatedHours) || 0;
+                    const isModified = Math.abs(newEstimatedHours - currentEstHours) > 0.001;
+                    const isReduction = newEstimatedHours < (currentEstHours - 0.001);
 
-                    if (newEstimatedHours !== currentEstHours) {
+                    if (isModified) {
                         // Estimate protection gates (Checks 6, 8)
-                        if (existingTask.StatusID === 4) {
+                        if (Number(existingTask.StatusID) === 4) {
                             const err = new Error(
                                 `Cannot modify EstimatedHours on Task "${existingTask.TaskCode}": Task is already Completed.`
                             );
@@ -943,22 +1672,28 @@ exports.updateRow = async (rowId, updates) => {
                             throw err;
                         }
 
-                        if (existingTask.timeLogCount > 0 && newEstimatedHours < Number(existingTask.totalLoggedHours)) {
-                            const err = new Error(
-                                `Cannot reduce EstimatedHours (${newEstimatedHours}h) on Task "${existingTask.TaskCode}": ` +
-                                `Task has ${existingTask.totalLoggedHours}h of logged production time.`
-                            );
-                            err.statusCode = 400;
-                            throw err;
-                        }
+                        // Only enforce reduction floor when EstimatedHours is actually being reduced;
+                        // increasing EstimatedHours (e.g. approving additional bid after logged overruns) must be allowed.
+                        if (isReduction) {
+                            const loggedHours = Number(existingTask.totalLoggedHours) || 0;
+                            if (existingTask.timeLogCount > 0 && (newEstimatedHours + 0.001) < loggedHours) {
+                                const err = new Error(
+                                    `Cannot reduce EstimatedHours (${newEstimatedHours}h) on Task "${existingTask.TaskCode}": ` +
+                                    `Task has ${Number(loggedHours.toFixed(2))}h of logged production time.`
+                                );
+                                err.statusCode = 400;
+                                throw err;
+                            }
 
-                        if (existingTask.assignmentCount > 0 && newEstimatedHours < Number(existingTask.activeAssignedTargetHours)) {
-                            const err = new Error(
-                                `Cannot reduce EstimatedHours (${newEstimatedHours}h) on Task "${existingTask.TaskCode}": ` +
-                                `Task has ${existingTask.activeAssignedTargetHours}h actively assigned to artists.`
-                            );
-                            err.statusCode = 400;
-                            throw err;
+                            const activeAssignedHours = Number(existingTask.activeAssignedTargetHours) || 0;
+                            if (existingTask.assignmentCount > 0 && (newEstimatedHours + 0.001) < activeAssignedHours) {
+                                const err = new Error(
+                                    `Cannot reduce EstimatedHours (${newEstimatedHours}h) on Task "${existingTask.TaskCode}": ` +
+                                    `Task has ${Number(activeAssignedHours.toFixed(2))}h actively assigned to artists.`
+                                );
+                                err.statusCode = 400;
+                                throw err;
+                            }
                         }
                     }
 
@@ -967,8 +1702,8 @@ exports.updateRow = async (rowId, updates) => {
                     updateTaskReq.input('TaskId', sql.BigInt, taskId);
                     updateTaskReq.input('EstimatedHours', sql.Decimal(10, 2), newEstimatedHours);
                     updateTaskReq.input('DueDate', sql.Date, dueDate);
-                    updateTaskReq.input('Description', sql.NVarChar, description || null);
-                    updateTaskReq.input('TaskCode', sql.VarChar(30), taskCode);
+                    updateTaskReq.input('Description', sql.VarChar(1000), safeDescription);
+                    updateTaskReq.input('TaskCode', sql.VarChar(30), resolvedTaskCode);
                     updateTaskReq.input('TaskName', sql.VarChar(200), taskName);
                     await updateTaskReq.query(`
                         UPDATE TaskMaster
@@ -1008,26 +1743,36 @@ exports.updateRow = async (rowId, updates) => {
             warnings: warnings.length > 0 ? warnings : undefined
         };
     } catch (err) {
-        await transaction.rollback();
-        throw err;
+        await safeRollbackAndRethrow(transaction, err, 'updateRow');
     }
 };
 
-exports.revalidateBatch = async (batchId) => {
-    const pool = await sql.connect(config);
-    const rowsResult = await pool.request()
-        .input('BatchID', sql.BigInt, batchId)
-        .query(`SELECT * FROM ImportBatchRow WHERE ImportBatchID = @BatchID`);
-
-    const rows = rowsResult.recordset;
-    let validCount = 0;
-    let invalidCount = 0;
-
-    const shotSet = new Set();
+exports.revalidateBatch = async (batchId, { pool: externalPool = null } = {}) => {
+    const pool = externalPool || (await sql.connect(config));
     const transaction = new sql.Transaction(pool);
     await transaction.begin();
 
     try {
+        await acquireBatchAppLock(transaction, batchId);
+        const batchRes = await new sql.Request(transaction)
+            .input('BatchID', sql.BigInt, batchId)
+            .query(`SELECT ImportBatchID, BatchNo, ImportStatus FROM ImportBatch WITH (UPDLOCK, HOLDLOCK) WHERE ImportBatchID = @BatchID`);
+        if (!batchRes.recordset || batchRes.recordset.length === 0) {
+            throw createImportError(404, `ImportBatch with ID ${batchId} not found.`);
+        }
+        if (batchRes.recordset[0].ImportStatus === 'CANCELLED') {
+            throw createImportError(409, `Cannot revalidate CANCELLED ImportBatch ${batchRes.recordset[0].BatchNo}.`);
+        }
+
+        const rowsResult = await new sql.Request(transaction)
+            .input('BatchID', sql.BigInt, batchId)
+            .query(`SELECT * FROM ImportBatchRow WITH (UPDLOCK, HOLDLOCK) WHERE ImportBatchID = @BatchID`);
+
+        const rows = rowsResult.recordset || [];
+        let validCount = 0;
+        let invalidCount = 0;
+
+        const shotSet = new Set();
         for (const row of rows) {
             const validation = runValidations(row);
 
@@ -1087,8 +1832,7 @@ exports.revalidateBatch = async (batchId) => {
             invalid: invalidCount
         };
     } catch (err) {
-        await transaction.rollback();
-        throw err;
+        await safeRollbackAndRethrow(transaction, err, 'revalidateBatch');
     }
 };
 
@@ -1101,68 +1845,66 @@ async function getNextIdWithLock(transaction, tableName, idColumnName) {
     return result.recordset[0].NextId;
 }
 
-exports.approveBatch = async (batchId, userId) => {
-    const pool = await sql.connect(config);
+exports.approveBatch = async (batchId, userId, { pool: externalPool = null } = {}) => {
+    const pool = externalPool || (await sql.connect(config));
 
-    // 1. Pre-validation: Fetch batch details
-    const batchReq = pool.request();
-    batchReq.input('BatchID', sql.BigInt, batchId);
-    const batchRes = await batchReq.query(`
-        SELECT ImportBatchID, BatchNo, BatchName, ImportStatus, TotalRecords, SuccessRecords, FailedRecords
-        FROM ImportBatch
-        WHERE ImportBatchID = @BatchID
-    `);
-
-    if (!batchRes.recordset || batchRes.recordset.length === 0) {
-        throw new Error(`ImportBatch with ID ${batchId} not found.`);
-    }
-
-    const batch = batchRes.recordset[0];
-
-    // Idempotency check: Cannot approve an already approved batch
-    if (batch.ImportStatus === 'APPROVED') {
-        throw new Error(`ImportBatch ${batch.BatchNo} is already APPROVED.`);
-    }
-
-    if (batch.ImportStatus !== 'STAGED') {
-        throw new Error(`ImportBatch ${batch.BatchNo} cannot be approved because current status is '${batch.ImportStatus}'. Expected 'STAGED'.`);
-    }
-
-    // 2. Pre-validation: Fetch and validate all rows
-    const rowsReq = pool.request();
-    rowsReq.input('BatchID', sql.BigInt, batchId);
-    const rowsRes = await rowsReq.query(`
-        SELECT *
-        FROM ImportBatchRow
-        WHERE ImportBatchID = @BatchID
-        ORDER BY RowNumber ASC
-    `);
-
-    const allRows = rowsRes.recordset || [];
-    if (allRows.length === 0) {
-        throw new Error(`ImportBatch ${batch.BatchNo} contains no row data.`);
-    }
-
-    const invalidRows = allRows.filter(r => r.ValidationStatus !== 'VALID');
-    if (invalidRows.length > 0) {
-        throw new Error(`Cannot approve batch ${batch.BatchNo}: Batch contains ${invalidRows.length} invalid record(s). Fix validation errors before approving.`);
-    }
-
-    // Validate hierarchy fields on all rows
-    for (const row of allRows) {
-        const shotCode = (row.ShotName || row.ClientShotName || '').trim();
-        const project = (row.Project || 'NIKAM').trim();
-        const reel = (row.Episode || 'R01').trim();
-        if (!shotCode || !project || !reel) {
-            throw new Error(`Row ${row.RowNumber} is missing required hierarchy fields (Project, Reel/Episode, or ShotName).`);
-        }
-    }
-
-    // 3. Transactional Execution
     const transaction = new sql.Transaction(pool);
     await transaction.begin();
 
     try {
+        await acquireBatchAppLock(transaction, batchId);
+
+        const batchReq = new sql.Request(transaction);
+        batchReq.input('BatchID', sql.BigInt, batchId);
+        const batchRes = await batchReq.query(`
+            SELECT ImportBatchID, BatchNo, BatchName, ImportStatus, TotalRecords, SuccessRecords, FailedRecords
+            FROM ImportBatch WITH (UPDLOCK, HOLDLOCK)
+            WHERE ImportBatchID = @BatchID
+        `);
+
+        if (!batchRes.recordset || batchRes.recordset.length === 0) {
+            throw createImportError(404, `ImportBatch with ID ${batchId} not found.`);
+        }
+
+        const batch = batchRes.recordset[0];
+
+        if (batch.ImportStatus === 'CANCELLED') {
+            throw createImportError(409, `ImportBatch ${batch.BatchNo} has been CANCELLED and cannot be approved.`);
+        }
+        if (batch.ImportStatus === 'APPROVED') {
+            throw createImportError(400, `ImportBatch ${batch.BatchNo} is already APPROVED.`);
+        }
+        if (batch.ImportStatus !== 'STAGED' && batch.ImportStatus !== 'Pending') {
+            throw createImportError(400, `ImportBatch ${batch.BatchNo} cannot be approved because current status is '${batch.ImportStatus}'. Expected 'STAGED'.`);
+        }
+
+        const rowsReq = new sql.Request(transaction);
+        rowsReq.input('BatchID', sql.BigInt, batchId);
+        const rowsRes = await rowsReq.query(`
+            SELECT *
+            FROM ImportBatchRow WITH (UPDLOCK, HOLDLOCK)
+            WHERE ImportBatchID = @BatchID
+            ORDER BY RowNumber ASC
+        `);
+
+        const allRows = rowsRes.recordset || [];
+        if (allRows.length === 0) {
+            throw createImportError(400, `ImportBatch ${batch.BatchNo} contains no row data.`);
+        }
+
+        const rowStats = evaluateRowSetValidation(allRows);
+        if (rowStats.invalidRows > 0) {
+            throw createImportError(400, `Cannot approve batch ${batch.BatchNo}: Batch contains ${rowStats.invalidRows} invalid record(s). Fix validation errors before approving.`);
+        }
+
+        for (const row of allRows) {
+            const shotCode = (row.ShotName || row.ClientShotName || '').trim();
+            const project = (row.Project || 'NIKAM').trim();
+            const reel = (row.Episode || 'R01').trim();
+            if (!shotCode || !project || !reel) {
+                throw createImportError(400, `Row ${row.RowNumber} is missing required hierarchy fields (Project, Reel/Episode, or ShotName).`);
+            }
+        }
         const projectCodeName = (allRows[0].Project || 'NIKAM').trim();
 
         // 3.1 Resolve/Create ProjectMaster with UPDLOCK
@@ -1339,74 +2081,76 @@ exports.approveBatch = async (batchId, userId) => {
         };
 
     } catch (err) {
-        await transaction.rollback();
-        throw err;
+        await safeRollbackAndRethrow(transaction, err, 'approveBatch');
     }
 };
 
-exports.createBatchTasks = async (batchId, userId) => {
-    const pool = await sql.connect(config);
+exports.createBatchTasks = async (batchId, userId, { pool: externalPool = null } = {}) => {
+    const pool = externalPool || (await sql.connect(config));
 
-    // 1. Fetch Batch
-    const batchReq = pool.request();
-    batchReq.input('BatchID', sql.BigInt, batchId);
-    const batchRes = await batchReq.query(`
-        SELECT ImportBatchID, BatchNo, BatchName, ImportStatus, TotalRecords
-        FROM ImportBatch
-        WHERE ImportBatchID = @BatchID
-    `);
-
-    if (!batchRes.recordset || batchRes.recordset.length === 0) {
-        throw new Error(`ImportBatch with ID ${batchId} not found.`);
-    }
-
-    const batch = batchRes.recordset[0];
-    if (batch.ImportStatus !== 'APPROVED') {
-        throw new Error(`ImportBatch ${batch.BatchNo} must be APPROVED before generating tasks. Current status: '${batch.ImportStatus}'.`);
-    }
-
-    // 2. Fetch rows
-    const rowsReq = pool.request();
-    rowsReq.input('BatchID', sql.BigInt, batchId);
-    const rowsRes = await rowsReq.query(`
-        SELECT *
-        FROM ImportBatchRow
-        WHERE ImportBatchID = @BatchID
-        ORDER BY RowNumber ASC
-    `);
-
-    const rows = rowsRes.recordset || [];
-    if (rows.length === 0) {
-        throw new Error(`ImportBatch ${batch.BatchNo} contains no rows.`);
-    }
-
-    // 3. Resolve Workflow Stages dynamically from WorkflowStageMaster
-    const stageNames = ['Roto', 'Paint', 'Comp', 'CG'];
-    const stageMap = {};
-
-    const existingStagesRes = await pool.request().query(`SELECT StageId, StageName FROM WorkflowStageMaster`);
-    for (const r of existingStagesRes.recordset) {
-        stageMap[r.StageName.trim().toUpperCase()] = Number(r.StageId);
-    }
-
-    for (const name of stageNames) {
-        if (!stageMap[name.toUpperCase()]) {
-            const insRes = await pool.request()
-                .input('Name', sql.NVarChar, name)
-                .query(`
-                    INSERT INTO WorkflowStageMaster (StageName)
-                    OUTPUT INSERTED.StageId
-                    VALUES (@Name)
-                `);
-            stageMap[name.toUpperCase()] = Number(insRes.recordset[0].StageId);
-        }
-    }
-
-    // 4. Transactional Task Creation
     const transaction = new sql.Transaction(pool);
     await transaction.begin();
 
     try {
+        await acquireBatchAppLock(transaction, batchId);
+
+        // 1. Fetch & Lock Batch inside transaction (prevents concurrent cancel vs create-tasks)
+        const batchReq = new sql.Request(transaction);
+        batchReq.input('BatchID', sql.BigInt, batchId);
+        const batchRes = await batchReq.query(`
+            SELECT ImportBatchID, BatchNo, BatchName, ProjectID, ImportStatus, TotalRecords
+            FROM ImportBatch WITH (UPDLOCK, HOLDLOCK)
+            WHERE ImportBatchID = @BatchID
+        `);
+
+        if (!batchRes.recordset || batchRes.recordset.length === 0) {
+            throw createImportError(404, `ImportBatch with ID ${batchId} not found.`);
+        }
+
+        const batch = batchRes.recordset[0];
+        if (batch.ImportStatus === 'CANCELLED') {
+            throw createImportError(409, `ImportBatch ${batch.BatchNo} has been CANCELLED and cannot be used to create tasks.`);
+        }
+        if (batch.ImportStatus !== 'APPROVED') {
+            throw createImportError(400, `ImportBatch ${batch.BatchNo} must be APPROVED before generating tasks. Current status: '${batch.ImportStatus}'.`);
+        }
+
+        // 2. Fetch rows inside locked transaction
+        const rowsReq = new sql.Request(transaction);
+        rowsReq.input('BatchID', sql.BigInt, batchId);
+        const rowsRes = await rowsReq.query(`
+            SELECT *
+            FROM ImportBatchRow WITH (UPDLOCK, HOLDLOCK)
+            WHERE ImportBatchID = @BatchID
+            ORDER BY RowNumber ASC
+        `);
+
+        const rows = rowsRes.recordset || [];
+        if (rows.length === 0) {
+            throw createImportError(400, `ImportBatch ${batch.BatchNo} contains no rows.`);
+        }
+
+        // 3. Resolve Workflow Stages dynamically from WorkflowStageMaster
+        const stageNames = ['Roto', 'Paint', 'Comp', 'CG'];
+        const stageMap = {};
+
+        const existingStagesRes = await new sql.Request(transaction).query(`SELECT StageId, StageName FROM WorkflowStageMaster`);
+        for (const r of existingStagesRes.recordset) {
+            stageMap[r.StageName.trim().toUpperCase()] = Number(r.StageId);
+        }
+
+        for (const name of stageNames) {
+            if (!stageMap[name.toUpperCase()]) {
+                const insRes = await new sql.Request(transaction)
+                    .input('Name', sql.NVarChar, name)
+                    .query(`
+                        INSERT INTO WorkflowStageMaster (StageName)
+                        OUTPUT INSERTED.StageId
+                        VALUES (@Name)
+                    `);
+                stageMap[name.toUpperCase()] = Number(insRes.recordset[0].StageId);
+            }
+        }
         let tasksCreated = 0;
         let tasksUpdated = 0;
         let skippedDepartments = 0;
@@ -1422,20 +2166,43 @@ exports.createBatchTasks = async (batchId, userId) => {
             const shotCode = (row.ShotName || row.ClientShotName || '').trim();
             if (!shotCode) continue;
 
-            // Resolve ShotID from ShotMaster
-            const shotReq = new sql.Request(transaction);
-            shotReq.input('ShotCode', sql.NVarChar, shotCode);
-            const shotRes = await shotReq.query(`
-                SELECT TOP 1 ShotId FROM ShotMaster WITH (UPDLOCK, HOLDLOCK)
-                WHERE ShotCode = @ShotCode
-            `);
+            // Resolve ShotID strictly via Project -> Reel/Sequence -> ShotCode hierarchy
+            let batchProjectId = batch.ProjectID || null;
+            if (!batchProjectId && row.Project) {
+                const projLookupReq = new sql.Request(transaction);
+                projLookupReq.input('ProjectVal', sql.NVarChar(255), String(row.Project).trim());
+                const projLookupRes = await projLookupReq.query(`
+                    SELECT TOP 1 ProjectId
+                    FROM ProjectMaster
+                    WHERE ProjectCode = @ProjectVal OR ProjectName = @ProjectVal
+                `);
+                if (projLookupRes.recordset && projLookupRes.recordset.length > 0) {
+                    batchProjectId = projLookupRes.recordset[0].ProjectId;
+                }
+            }
 
-            if (!shotRes.recordset || shotRes.recordset.length === 0) {
-                console.warn(`[createBatchTasks] ShotCode '${shotCode}' not found in ShotMaster. Skipping.`);
+            if (!batchProjectId) {
+                throw new Error(
+                    `Row ${row.RowNumber}: Unable to resolve Project "${row.Project || ''}" in ProjectMaster for Shot "${shotCode}".`
+                );
+            }
+
+            const effectiveEpisode = (row.Episode || row.Reel || 'R01').trim();
+            const shotMatches = await findShotsByBusinessKey(transaction, batchProjectId, effectiveEpisode, shotCode);
+
+            if (shotMatches.length > 1) {
+                throw new Error(
+                    `Row ${row.RowNumber}: Ambiguous shot match for "${shotCode}" in Reel/Sequence "${effectiveEpisode}": ` +
+                    `${formatShotConflictDetails(shotMatches)}. Task creation halted.`
+                );
+            }
+
+            if (shotMatches.length === 0) {
+                console.warn(`[createBatchTasks] ShotCode '${shotCode}' (ProjectId=${batchProjectId}, Episode='${effectiveEpisode}') not found in ShotMaster. Skipping.`);
                 continue;
             }
 
-            const shotId = shotRes.recordset[0].ShotId;
+            const shotId = shotMatches[0].ShotId;
             const description = (row.SOW || row.VFXWorkDescription || row.Notes || '').trim();
             const dueDate = row.ETA ? new Date(row.ETA) : null;
 
@@ -1455,65 +2222,102 @@ exports.createBatchTasks = async (batchId, userId) => {
                 }
 
                 deptCounts[item.name]++;
-                let taskCode = `${shotCode}_${item.name}`;
-                if (taskCode.length > 30) {
-                    const suffix = `_${item.name}`;
-                    taskCode = `${shotCode.substring(0, 30 - suffix.length)}${suffix}`;
-                }
-                const taskName = `${shotCode} - ${item.name}`;
+                const { taskName, description: safeDescription } = buildTaskFieldValues(shotCode, item.name, description);
 
                 // Check if task exists for (ShotID, WorkflowStageID)
                 const taskCheckReq = new sql.Request(transaction);
                 taskCheckReq.input('ShotID', sql.BigInt, shotId);
                 taskCheckReq.input('StageID', sql.BigInt, item.stageId);
                 const taskCheckRes = await taskCheckReq.query(`
-                    SELECT TaskID FROM TaskMaster WITH (UPDLOCK, HOLDLOCK)
+                    SELECT TaskID, TaskCode FROM TaskMaster WITH (UPDLOCK, HOLDLOCK)
                     WHERE ShotID = @ShotID AND WorkflowStageID = @StageID
                 `);
 
                 const estimatedHours = item.bid * 8;
 
                 if (taskCheckRes.recordset && taskCheckRes.recordset.length > 0) {
-                    // Idempotent Update
+                    // Idempotent Update (preserves existing TaskCode)
                     const existingTaskId = taskCheckRes.recordset[0].TaskID;
                     const updateTaskReq = new sql.Request(transaction);
                     updateTaskReq.input('TaskID', sql.BigInt, existingTaskId);
                     updateTaskReq.input('EstimatedHours', sql.Decimal(10, 2), estimatedHours);
-                    updateTaskReq.input('Description', sql.NVarChar, description || null);
+                    updateTaskReq.input('TaskName', sql.VarChar(200), taskName);
+                    updateTaskReq.input('Description', sql.VarChar(1000), safeDescription);
                     updateTaskReq.input('DueDate', sql.Date, dueDate);
                     updateTaskReq.input('ModifiedBy', sql.BigInt, userId || null);
 
                     await updateTaskReq.query(`
                         UPDATE TaskMaster
                         SET EstimatedHours = @EstimatedHours,
+                            TaskName = @TaskName,
                             Description = COALESCE(@Description, Description),
                             DueDate = COALESCE(@DueDate, DueDate),
                             ModifiedBy = @ModifiedBy,
                             ModifiedDate = GETDATE()
                         WHERE TaskID = @TaskID
                     `);
+
+                    await new sql.Request(transaction)
+                        .input('ImportBatchID', sql.BigInt, batchId)
+                        .input('RowNumber', sql.Int, row.RowNumber)
+                        .input('EntityCode', sql.VarChar(100), item.name)
+                        .input('EntityName', sql.VarChar(255), taskCheckRes.recordset[0].TaskCode || taskName)
+                        .input('ImportedRecordID', sql.BigInt, existingTaskId)
+                        .query(`
+                            IF NOT EXISTS (
+                                SELECT 1 FROM ImportBatchDetail
+                                WHERE ImportBatchID = @ImportBatchID AND EntityType = 'TASK' AND ImportedRecordID = @ImportedRecordID
+                            )
+                            INSERT INTO ImportBatchDetail (
+                                ImportBatchID, RowNumber, EntityType, EntityCode, EntityName,
+                                ValidationStatus, ImportedRecordID, ImportedOn, Remarks, CreatedDate
+                            ) VALUES (
+                                @ImportBatchID, @RowNumber, 'TASK', @EntityCode, @EntityName,
+                                'VALID', @ImportedRecordID, GETDATE(), 'UPDATED', GETDATE()
+                            )
+                        `);
                     tasksUpdated++;
                 } else {
-                    // Insert New Task (TaskID is IDENTITY column)
+                    // Insert New Task (TaskID is IDENTITY column) with guaranteed-unique TaskCode
+                    const uniqueTaskCode = await resolveUniqueTaskCode(transaction, shotId, shotCode, item.name);
                     const insertTaskReq = new sql.Request(transaction);
                     insertTaskReq.input('ShotID', sql.BigInt, shotId);
-                    insertTaskReq.input('TaskCode', sql.VarChar(100), taskCode);
+                    insertTaskReq.input('TaskCode', sql.VarChar(30), uniqueTaskCode);
                     insertTaskReq.input('TaskName', sql.VarChar(200), taskName);
                     insertTaskReq.input('WorkflowStageID', sql.BigInt, item.stageId);
                     insertTaskReq.input('EstimatedHours', sql.Decimal(10, 2), estimatedHours);
                     insertTaskReq.input('DueDate', sql.Date, dueDate);
-                    insertTaskReq.input('Description', sql.VarChar(1000), description || null);
+                    insertTaskReq.input('Description', sql.VarChar(1000), safeDescription);
                     insertTaskReq.input('CreatedBy', sql.BigInt, userId || null);
 
-                    await insertTaskReq.query(`
+                    const insTaskRes = await insertTaskReq.query(`
                         INSERT INTO TaskMaster (
                             ShotID, TaskCode, TaskName, WorkflowStageID,
                             EstimatedHours, DueDate, Description, IsActive, IsDeleted, CreatedBy, CreatedDate
-                        ) VALUES (
+                        )
+                        OUTPUT INSERTED.TaskID
+                        VALUES (
                             @ShotID, @TaskCode, @TaskName, @WorkflowStageID,
                             @EstimatedHours, @DueDate, @Description, 1, 0, @CreatedBy, GETDATE()
                         )
                     `);
+                    const createdTaskId = insTaskRes.recordset[0].TaskID;
+
+                    await new sql.Request(transaction)
+                        .input('ImportBatchID', sql.BigInt, batchId)
+                        .input('RowNumber', sql.Int, row.RowNumber)
+                        .input('EntityCode', sql.VarChar(100), item.name)
+                        .input('EntityName', sql.VarChar(255), uniqueTaskCode)
+                        .input('ImportedRecordID', sql.BigInt, createdTaskId)
+                        .query(`
+                            INSERT INTO ImportBatchDetail (
+                                ImportBatchID, RowNumber, EntityType, EntityCode, EntityName,
+                                ValidationStatus, ImportedRecordID, ImportedOn, Remarks, CreatedDate
+                            ) VALUES (
+                                @ImportBatchID, @RowNumber, 'TASK', @EntityCode, @EntityName,
+                                'VALID', @ImportedRecordID, GETDATE(), 'CREATED', GETDATE()
+                            )
+                        `);
                     tasksCreated++;
                 }
 
@@ -1535,13 +2339,199 @@ exports.createBatchTasks = async (batchId, userId) => {
         };
 
     } catch (err) {
-        await transaction.rollback();
-        throw err;
+        await safeRollbackAndRethrow(transaction, err, 'createBatchTasks');
     }
 };
 
-exports.getBatchSummary = async (batchId) => {
-    const pool = await sql.connect(config);
+exports.getBatchCancellationPreview = async (batchId, { pool: externalPool = null } = {}) => {
+    const pool = externalPool || (await sql.connect(config));
+    const ctx = await buildBatchClassificationContext(pool);
+    const batch = ctx.batches.find((b) => Number(b.ImportBatchID) === Number(batchId));
+    if (!batch) {
+        throw createImportError(404, `ImportBatch with ID ${batchId} not found.`);
+    }
+    const cls = classifySingleBatch(batch, ctx, true);
+    return {
+        importBatchId: Number(batch.ImportBatchID),
+        batchNo: batch.BatchNo,
+        fileName: batch.BatchName || batch.SourceFileName,
+        importStatus: batch.ImportStatus,
+        effectiveStatus: cls.effectiveStatus,
+        totalRows: cls.totalRows,
+        validRows: cls.validRows,
+        invalidRows: cls.invalidRows,
+        expectedTaskCount: cls.expectedTaskCount,
+        createdTaskCount: cls.createdTaskCount,
+        uncreatedTaskCount: cls.uncreatedTaskCount,
+        isCancellable: cls.isCancellable,
+        requiresManualReview: cls.requiresManualReview,
+        ownershipMode: cls.ownershipMode,
+        ownershipReason: cls.ownershipReason,
+        blockReason: cls.blockReason,
+        cancellationAudit: cls.cancellationAudit,
+        linkedTasks: cls.linkedTasks
+    };
+};
+
+exports.cancelBatch = async (batchId, { userId, reason, ipAddress = null, machineName = null, pool: externalPool = null } = {}) => {
+    const cleanReason = String(reason || '').trim();
+    if (!cleanReason) {
+        throw createImportError(400, 'Cancellation reason is mandatory.');
+    }
+    if (cleanReason.length > 900) {
+        throw createImportError(400, 'Cancellation reason cannot exceed 900 characters.');
+    }
+
+    const pool = externalPool || (await sql.connect(config));
+    const transaction = new sql.Transaction(pool);
+    await transaction.begin();
+
+    try {
+        await acquireBatchAppLock(transaction, batchId);
+
+        // Lock target batch inside transaction to prevent concurrent create-tasks / approve
+        const lockBatchRes = await new sql.Request(transaction)
+            .input('BatchID', sql.BigInt, batchId)
+            .query(`SELECT * FROM ImportBatch WITH (UPDLOCK, HOLDLOCK) WHERE ImportBatchID = @BatchID`);
+
+        if (!lockBatchRes.recordset || lockBatchRes.recordset.length === 0) {
+            throw createImportError(404, `ImportBatch with ID ${batchId} not found.`);
+        }
+        const lockedBatch = lockBatchRes.recordset[0];
+
+        // Build full authoritative classification inside the locked transaction
+        const ctx = await buildBatchClassificationContext(transaction);
+        const cls = classifySingleBatch(lockedBatch, ctx, true);
+
+        // Idempotency: if already CANCELLED, preserve existing audit/history and return safely
+        if (String(lockedBatch.ImportStatus || '').toUpperCase() === 'CANCELLED') {
+            await transaction.commit();
+            return {
+                success: true,
+                alreadyCancelled: true,
+                message: `Import batch ${lockedBatch.BatchNo} is already CANCELLED.`,
+                data: {
+                    importBatchId: Number(lockedBatch.ImportBatchID),
+                    batchNo: lockedBatch.BatchNo,
+                    fileName: lockedBatch.BatchName || lockedBatch.SourceFileName,
+                    importStatus: lockedBatch.ImportStatus,
+                    effectiveStatus: 'CANCELLED',
+                    totalRows: cls.totalRows,
+                    validRows: cls.validRows,
+                    invalidRows: cls.invalidRows,
+                    createdTaskCount: 0,
+                    uncreatedTaskCount: cls.uncreatedTaskCount,
+                    cancellationAudit: cls.cancellationAudit
+                }
+            };
+        }
+
+        // Strict block if production tasks exist, partial, or ambiguous historical ownership (NEEDS_REVIEW)
+        if (!cls.isCancellable) {
+            throw createImportError(409, cls.blockReason || 'Import batch cannot be cancelled automatically.', {
+                effectiveStatus: cls.effectiveStatus,
+                createdTaskCount: cls.createdTaskCount,
+                expectedTaskCount: cls.expectedTaskCount,
+                uncreatedTaskCount: cls.uncreatedTaskCount,
+                ownershipMode: cls.ownershipMode,
+                ownershipReason: cls.ownershipReason,
+                linkedTasks: cls.linkedTasks
+            });
+        }
+
+        const oldValueJson = JSON.stringify({
+            ImportStatus: lockedBatch.ImportStatus,
+            EffectiveStatus: cls.effectiveStatus,
+            IsActive: lockedBatch.IsActive,
+            ProjectID: lockedBatch.ProjectID,
+            TotalRecords: cls.totalRows,
+            SuccessRecords: cls.validRows,
+            FailedRecords: cls.invalidRows
+        });
+
+        const newValueJson = JSON.stringify({
+            ImportStatus: 'CANCELLED',
+            EffectiveStatus: 'CANCELLED',
+            IsActive: 0,
+            PreviousEffectiveStatus: cls.effectiveStatus,
+            CreatedTaskCount: 0,
+            CancelledBy: userId,
+            Reason: cleanReason
+        });
+
+        const combinedRemarks = lockedBatch.Remarks
+            ? `${lockedBatch.Remarks} | CANCELLED: ${cleanReason}`.slice(0, 1000)
+            : cleanReason.slice(0, 1000);
+
+        await new sql.Request(transaction)
+            .input('BatchID', sql.BigInt, batchId)
+            .input('Remarks', sql.VarChar(1000), combinedRemarks)
+            .query(`
+                UPDATE ImportBatch
+                SET ImportStatus = 'CANCELLED',
+                    IsActive = 0,
+                    ModifiedDate = GETDATE(),
+                    Remarks = @Remarks
+                WHERE ImportBatchID = @BatchID
+            `);
+
+        await new sql.Request(transaction)
+            .input('TableName', sql.VarChar(200), 'ImportBatch')
+            .input('RecordID', sql.BigInt, batchId)
+            .input('ActionType', sql.VarChar(20), 'CANCEL_IMPORT')
+            .input('OldValue', sql.VarChar(sql.MAX), oldValueJson)
+            .input('NewValue', sql.VarChar(sql.MAX), newValueJson)
+            .input('ChangedBy', sql.BigInt, userId || null)
+            .input('IPAddress', sql.VarChar(100), ipAddress ? String(ipAddress).slice(0, 100) : null)
+            .input('MachineName', sql.VarChar(200), machineName ? String(machineName).slice(0, 200) : null)
+            .input('Remarks', sql.VarChar(1000), cleanReason.slice(0, 1000))
+            .query(`
+                INSERT INTO AuditLog (
+                    TableName, RecordID, ActionType, OldValue, NewValue,
+                    ChangedBy, ChangedDate, IPAddress, MachineName, Remarks
+                ) VALUES (
+                    @TableName, @RecordID, @ActionType, @OldValue, @NewValue,
+                    @ChangedBy, GETDATE(), @IPAddress, @MachineName, @Remarks
+                )
+            `);
+
+        const freshUserRes = await new sql.Request(transaction)
+            .input('UID', sql.BigInt, userId || 0)
+            .query(`SELECT FullName FROM UserMaster WHERE UserId = @UID`);
+        const cancelledByName = freshUserRes.recordset?.[0]?.FullName || `User #${userId}`;
+
+        await transaction.commit();
+
+        return {
+            success: true,
+            alreadyCancelled: false,
+            message: `Import batch ${lockedBatch.BatchNo} cancelled safely.`,
+            data: {
+                importBatchId: Number(lockedBatch.ImportBatchID),
+                batchNo: lockedBatch.BatchNo,
+                fileName: lockedBatch.BatchName || lockedBatch.SourceFileName,
+                importStatus: 'CANCELLED',
+                effectiveStatus: 'CANCELLED',
+                totalRows: cls.totalRows,
+                validRows: cls.validRows,
+                invalidRows: cls.invalidRows,
+                createdTaskCount: 0,
+                uncreatedTaskCount: cls.uncreatedTaskCount,
+                cancellationAudit: {
+                    cancelledBy: userId ? Number(userId) : null,
+                    cancelledByName,
+                    cancelledAt: new Date().toISOString(),
+                    reason: cleanReason
+                }
+            }
+        };
+    } catch (err) {
+        await safeRollbackAndRethrow(transaction, err, 'cancelBatch');
+    }
+};
+
+exports.getBatchSummary = async (batchId, { pool: externalPool = null } = {}) => {
+    const pool = externalPool || (await sql.connect(config));
 
     const batchRes = await pool.request()
         .input('BatchID', sql.BigInt, batchId)
@@ -1622,4 +2612,6 @@ exports.parseDate = parseDate;
 exports.isValidCalendarDate = isValidCalendarDate;
 exports.toSafeDecimal = toSafeDecimal;
 exports.toSafeInt = toSafeInt;
+exports.buildTaskFieldValues = buildTaskFieldValues;
+exports.evaluateRowSetValidation = evaluateRowSetValidation;
 

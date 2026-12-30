@@ -5,6 +5,7 @@ import type { User, Role } from "@/lib/types";
 import { logoutApi } from "@/lib/api";
 import { useLuminaStore } from "@/lib/store";
 import { clearAuthInterceptorState } from "@/services/apiClient";
+import { clearAllPersistedPageStates, getActiveUserScopeId } from "@/lib/page-state";
 
 interface AuthState {
   isAuthenticated: boolean;
@@ -91,6 +92,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       loading: false,
     };
 
+    const prevScopeId = getActiveUserScopeId();
+    const newScopeId = String((data.user as any)?.userId ?? (data.user as any)?.id ?? "anon");
+    if (prevScopeId !== newScopeId) {
+      clearAllPersistedPageStates();
+    }
+
     setState(newState);
 
     try {
@@ -114,6 +121,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     clearAuthInterceptorState();
+    clearAllPersistedPageStates();
 
     setState({
       isAuthenticated: false,
@@ -128,6 +136,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     try {
       localStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem("vfx-monitoring-active-tabs");
       useLuminaStore.getState().setCurrentUser(null);
       useLuminaStore.getState().setAccessToken(null);
     } catch {

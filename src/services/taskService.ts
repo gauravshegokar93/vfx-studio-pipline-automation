@@ -8,7 +8,9 @@ export interface TaskItem {
   shotId?: number;
   shotCode: string;
   sequenceCode?: string;
+  reelId?: number;
   reelCode?: string;
+  reelName?: string;
   projectId?: number;
   projectCode?: string;
   projectName?: string;
@@ -32,12 +34,122 @@ export interface TaskItem {
   priorityId?: number | null;
   status: string;
   statusId?: number | null;
+  workflowStatus?: string | null;
+  holdReason?: string | null;
+  omitReason?: string | null;
+  leadKbCount?: number;
+  supKbCount?: number;
+  legacyInternalKbCount?: number;
+  internalKbCount?: number;
+  clientKbCount?: number;
   assignedArtistId?: number | null;
   assignedArtist?: string | null;
   assignedDate?: string | null;
   remarks?: string | null;
   complexity?: string;
   assignmentsJson?: string;
+  sessionCount?: number;
+  hasActiveSession?: boolean;
+  activeTimeLogId?: number | null;
+  activeSessionStartTime?: string | null;
+  activeElapsedSeconds?: number;
+  isPaused?: boolean;
+  progressPercent?: number;
+  reworkRound?: number | null;
+  reworkReason?: string | null;
+  reworkRemarks?: string | null;
+  reworkRequestedDate?: string | null;
+}
+
+export interface TaskDeleteDependencies {
+  assignmentCount: number;
+  assignmentHistoryCount: number;
+  timeLogCount: number;
+  loggedHours: number;
+  reviewCount: number;
+  reworkCount: number;
+  historyCount: number;
+  commentCount: number;
+  attachmentCount: number;
+  transferCount: number;
+  workStatusLogCount: number;
+  notificationCount: number;
+}
+
+export interface TaskDeletePreview {
+  exists: boolean;
+  isActive: boolean;
+  isDeleted: boolean;
+  taskId: number;
+  taskCode: string;
+  taskName: string;
+  shotId: number;
+  shotCode: string;
+  projectId?: number | null;
+  projectName: string;
+  reelName: string;
+  stageId?: number | null;
+  stage: string;
+  statusId: number | null;
+  statusName: string;
+  estimatedHours: number;
+  estimatedBid: number;
+  createdDate: string;
+  creationSource: string;
+  canDelete: boolean;
+  blockingReasons: string[];
+  dependencies: TaskDeleteDependencies;
+}
+
+export interface ActiveTaskSession {
+  timeLogId: number | null;
+  taskId: number;
+  taskCode: string;
+  taskName: string;
+  shotCode?: string | null;
+  projectId?: number | null;
+  projectName?: string | null;
+  startTime: string;
+  elapsedSeconds: number;
+}
+
+export interface DailyWorkLimitSummary {
+  limitSeconds: number;
+  limitHours: number;
+  workingSeconds?: number;
+  workingHours?: number;
+  workingDisplay?: string;
+  idleSeconds?: number;
+  idleHours?: number;
+  idleDisplay?: string;
+  breakSeconds?: number;
+  breakHours?: number;
+  breakDisplay?: string;
+  totalSeconds?: number;
+  usedSeconds: number;
+  usedHours: number;
+  remainingSeconds: number;
+  remainingHours: number;
+  utilizationPercent: number;
+  limitReached: boolean;
+  roleEnforced: boolean;
+  workDate: string;
+  timezone: string;
+  shiftStartTime: string;
+  nextResetAt: string;
+  nextResetDisplay: string;
+  usedDisplay: string;
+  limitDisplay: string;
+  remainingDisplay: string;
+  autoPausedTask?: {
+    timeLogId: number;
+    taskId: number;
+    taskCode: string;
+    taskName: string;
+    startTime: string;
+    endTime: string;
+    hoursWorked: number;
+  } | null;
 }
 
 export interface UserItem {
@@ -203,6 +315,29 @@ export interface TaskTimeSummary {
   activeSession: ActiveSessionInfo | null;
 }
 
+export interface DepartmentQueueReelOption {
+  id: number;
+  projectId: number;
+  reelName: string;
+}
+
+export interface DepartmentQueueBatchOption {
+  value: string;
+  label: string;
+  batchCode: string | null;
+  importBatchId: number;
+  batchNo: string;
+  batchName: string;
+}
+
+export interface DepartmentQueueWithOptionsResponse {
+  items: TaskItem[];
+  filterOptions: {
+    reels: DepartmentQueueReelOption[];
+    batches: DepartmentQueueBatchOption[];
+  };
+}
+
 export const taskService = {
   getAllTasks: async (params?: { shotId?: number; projectId?: string; stageId?: string; statusId?: string; artistId?: string; search?: string }): Promise<TaskItem[]> => {
     try {
@@ -214,7 +349,7 @@ export const taskService = {
     }
   },
 
-  getDepartmentQueue: async (stageId: string | number, params?: { projectId?: string; statusId?: string; artistId?: string; search?: string }): Promise<TaskItem[]> => {
+  getDepartmentQueue: async (stageId: string | number, params?: { projectId?: string; reelId?: string; batch?: string; statusId?: string; artistId?: string; search?: string }): Promise<TaskItem[]> => {
     try {
       const res = await apiClient.get(`/tasks/department-queue/${stageId}`, { params });
       return res.data.items || [];
@@ -224,13 +359,56 @@ export const taskService = {
     }
   },
 
-  getByArtist: async (artistId: number | string): Promise<TaskItem[]> => {
+  getDepartmentQueueWithOptions: async (
+    stageId: string | number,
+    params?: { projectId?: string; reelId?: string; batch?: string; statusId?: string; artistId?: string; search?: string },
+    signal?: AbortSignal
+  ): Promise<DepartmentQueueWithOptionsResponse> => {
+    const res = await apiClient.get(`/tasks/department-queue/${stageId}`, { params, signal });
+    return {
+      items: res.data?.items || [],
+      filterOptions: res.data?.filterOptions || { reels: [], batches: [] }
+    };
+  },
+
+  getByArtist: async (artistId: number | string, filters?: { startDate?: string; endDate?: string }): Promise<TaskItem[]> => {
     try {
-      const res = await apiClient.get(`/tasks/artist/${artistId}`);
+      const params: Record<string, string> = {};
+      if (filters?.startDate) params.startDate = filters.startDate;
+      if (filters?.endDate) params.endDate = filters.endDate;
+      const res = await apiClient.get(`/tasks/artist/${artistId}`, { params });
       return res.data.items || [];
     } catch (err) {
       console.error('[taskService.getByArtist] Error:', err);
       return [];
+    }
+  },
+
+  getArtistWorkbenchData: async (
+    artistId: number | string,
+    filters?: { startDate?: string; endDate?: string }
+  ): Promise<{
+    items: TaskItem[];
+    activeTask: ActiveTaskSession | null;
+    dailyLimit: DailyWorkLimitSummary | null;
+    todayLeave: any | null;
+    todayHoliday: any | null;
+  }> => {
+    try {
+      const params: Record<string, string> = {};
+      if (filters?.startDate) params.startDate = filters.startDate;
+      if (filters?.endDate) params.endDate = filters.endDate;
+      const res = await apiClient.get(`/tasks/artist/${artistId}`, { params });
+      return {
+        items: res.data?.items || [],
+        activeTask: res.data?.activeTask || null,
+        dailyLimit: res.data?.dailyLimit || null,
+        todayLeave: res.data?.todayLeave || null,
+        todayHoliday: res.data?.todayHoliday || null,
+      };
+    } catch (err) {
+      console.error('[taskService.getArtistWorkbenchData] Error:', err);
+      return { items: [], activeTask: null, dailyLimit: null, todayLeave: null, todayHoliday: null };
     }
   },
 
@@ -263,6 +441,48 @@ export const taskService = {
     } catch (err: any) {
       console.error('[taskService] reassignRemainingBid error:', err);
       const message = err.response?.data?.message || err.message || 'Failed to reassign remaining bid';
+      throw new Error(message);
+    }
+  },
+
+  async completeZeroBidAssignment(assignmentId: number, payload?: { taskId?: number; remarks?: string }) {
+    try {
+      const response = await apiClient.post(`/assignments/${assignmentId}/complete-zero-bid`, payload || {});
+      return response.data;
+    } catch (err: any) {
+      console.error('[taskService] completeZeroBidAssignment error:', err);
+      const message = err.response?.data?.message || err.message || 'Failed to mark zero-Bid assignment as Completed';
+      throw new Error(message);
+    }
+  },
+
+  async completeUnassignedTask(taskId: number, payload?: { remarks?: string }) {
+    try {
+      const response = await apiClient.post(`/tasks/${taskId}/complete-unassigned`, payload || {});
+      return response.data;
+    } catch (err: any) {
+      console.error('[taskService] completeUnassignedTask error:', err);
+      const message = err.response?.data?.message || err.message || 'Failed to mark unassigned task as Completed';
+      throw new Error(message);
+    }
+  },
+
+  async getTaskDeletePreview(taskId: number | string): Promise<TaskDeletePreview> {
+    try {
+      const response = await apiClient.get(`/tasks/${taskId}/delete-preview`);
+      return response.data?.data;
+    } catch (err: any) {
+      const message = err.response?.data?.message || err.message || 'Failed to verify task dependencies';
+      throw new Error(message);
+    }
+  },
+
+  async deleteTask(taskId: number | string, reason: string) {
+    try {
+      const response = await apiClient.delete(`/tasks/${taskId}`, { data: { reason } });
+      return response.data;
+    } catch (err: any) {
+      const message = err.response?.data?.message || err.message || 'Failed to delete task';
       throw new Error(message);
     }
   },
@@ -328,6 +548,21 @@ export const taskService = {
     }
   },
 
+  getDepartmentProgressWithMeta: async (params?: { projectId?: string; dateRange?: string; startDate?: string; endDate?: string }): Promise<{
+    items: DepartmentProgressItem[];
+    projectsList: { id: string; projectCode: string; projectName: string }[];
+    scope?: string;
+    authorizedDepartment?: string;
+  }> => {
+    const res = await apiClient.get('/reports/department-progress', { params });
+    return {
+      items: res.data?.items || [],
+      projectsList: res.data?.projectsList || [],
+      scope: res.data?.scope,
+      authorizedDepartment: res.data?.authorizedDepartment,
+    };
+  },
+
   getArtistWorkloadReport: async (params?: { departmentId?: string; searchQuery?: string }): Promise<ArtistWorkloadReportItem[]> => {
     try {
       const res = await apiClient.get('/reports/artist-workload', { params });
@@ -385,15 +620,47 @@ export const taskService = {
     }
   },
 
-  startWorkSession: async (taskId: number | string): Promise<{ success: boolean; error?: string; message?: string; activeSession?: any; timeLog?: any }> => {
+  startWorkSession: async (taskId: number | string): Promise<{ success: boolean; error?: string; message?: string; activeSession?: any; activeTask?: ActiveTaskSession; dailyLimit?: DailyWorkLimitSummary; timeLog?: any }> => {
     try {
       const res = await apiClient.post('/time-logs/start', { taskId: Number(taskId) });
-      return { success: true, message: res.data.message, timeLog: res.data.timeLog };
+      return { success: true, message: res.data.message, timeLog: res.data.timeLog, dailyLimit: res.data.dailyLimit };
     } catch (err: any) {
       const error = err.response?.data?.error || 'START_FAILED';
       const message = err.response?.data?.message || err.message || 'Failed to start session';
       const activeSession = err.response?.data?.activeSession;
-      return { success: false, error, message, activeSession };
+      const activeTask = err.response?.data?.activeTask;
+      const dailyLimit = err.response?.data?.dailyLimit;
+      return { success: false, error, message, activeSession, activeTask, dailyLimit };
+    }
+  },
+
+  getDailyWorkStatus: async (): Promise<DailyWorkLimitSummary | null> => {
+    try {
+      const res = await apiClient.get('/time-logs/daily-status');
+      return res.data?.dailyLimit || null;
+    } catch (err) {
+      console.error('[taskService.getDailyWorkStatus] Error:', err);
+      return null;
+    }
+  },
+
+  enforceDailyLimit: async (): Promise<DailyWorkLimitSummary | null> => {
+    try {
+      const res = await apiClient.post('/time-logs/enforce-daily-limit');
+      return res.data?.dailyLimit || null;
+    } catch (err) {
+      console.error('[taskService.enforceDailyLimit] Error:', err);
+      return null;
+    }
+  },
+
+  getActiveWorkSession: async (): Promise<ActiveTaskSession | null> => {
+    try {
+      const res = await apiClient.get('/time-logs/active');
+      return res.data?.activeTask || null;
+    } catch (err) {
+      console.error('[taskService.getActiveWorkSession] Error:', err);
+      return null;
     }
   },
 
@@ -458,13 +725,19 @@ export const taskService = {
     }
   },
 
-  getReviewQueue: async (): Promise<TaskReviewQueueItem[]> => {
+  getReviewQueue: async (stageId?: string): Promise<TaskReviewQueueItem[] & { department?: string; isStudioManagement?: boolean; stageId?: number | null }> => {
     try {
-      const res = await apiClient.get('/reviews/queue');
-      return res.data.tasks || [];
+      const url = stageId && stageId !== 'all' ? `/reviews/queue?stageId=${stageId}` : '/reviews/queue';
+      const res = await apiClient.get(url);
+      const tasks = res.data.tasks || [];
+      return Object.assign(tasks, {
+        department: res.data.department,
+        isStudioManagement: res.data.isStudioManagement,
+        stageId: res.data.stageId
+      });
     } catch (err) {
       console.error('[taskService.getReviewQueue] Error:', err);
-      return [];
+      return Object.assign([], { department: undefined, isStudioManagement: false, stageId: null });
     }
   },
 
@@ -519,8 +792,263 @@ export const taskService = {
       const message = err.response?.data?.message || err.message || 'Failed to reopen task for client revision';
       return { success: false, error, message };
     }
+  },
+
+  getUnifiedReviewQueue: async (params?: {
+    stageFilter?: string;
+    stageId?: string | number;
+    projectId?: string | number;
+    search?: string;
+  }): Promise<UnifiedReviewQueueResponse> => {
+    const res = await apiClient.get('/reviews/queue', { params });
+    return res.data;
+  },
+
+  transitionWorkflow: async (payload: {
+    action: string;
+    assignmentId?: number | null;
+    taskId?: number | null;
+    targetAssignmentIds?: number[];
+    reason?: string;
+    remarks?: string;
+    rating?: number | null;
+    clientId?: number | null;
+    versionLabel?: string;
+    deliveryReference?: string;
+    startTimer?: boolean;
+  }): Promise<{
+    success: boolean;
+    message: string;
+    action?: string;
+    taskId?: number;
+    assignmentId?: number | null;
+    newWorkflowStatus?: string;
+    previousWorkflowStatus?: string;
+    clientSubmissionId?: number | null;
+  }> => {
+    try {
+      const res = await apiClient.post('/reviews/workflow/transition', payload);
+      return res.data;
+    } catch (err: any) {
+      return {
+        success: false,
+        message: err?.response?.data?.message || err?.message || 'Workflow action failed',
+      };
+    }
+  },
+
+  getInlineClients: async (): Promise<InlineClientItem[]> => {
+    try {
+      const res = await apiClient.get('/reviews/clients');
+      return res.data?.clients || res.data?.items || [];
+    } catch (err) {
+      console.error('[taskService.getInlineClients] Error:', err);
+      return [];
+    }
+  },
+
+  createInlineClient: async (payload: {
+    clientName: string;
+    contactPerson?: string;
+    email?: string;
+    phone?: string;
+  }): Promise<{ success: boolean; message?: string; item?: InlineClientItem }> => {
+    try {
+      const res = await apiClient.post('/reviews/clients', payload);
+      return {
+        success: Boolean(res.data?.success),
+        message: res.data?.message,
+        item: res.data?.client || res.data?.item,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        message: err?.response?.data?.message || err?.message || 'Failed to create client',
+      };
+    }
+  },
+
+  getTaskKbHistory: async (taskId: number | string): Promise<TaskKbHistoryResponse | null> => {
+    try {
+      const res = await apiClient.get(`/tasks/${taskId}/kb-history`);
+      return res.data;
+    } catch (err) {
+      console.error('[taskService.getTaskKbHistory] Error:', err);
+      return null;
+    }
   }
 };
+
+export interface InlineClientItem {
+  clientId: number;
+  clientName: string;
+  clientCode?: string | null;
+  contactPerson?: string | null;
+  email?: string | null;
+  phone?: string | null;
+}
+
+export interface UnifiedReviewQueueAssignment {
+  assignmentId: number;
+  userId: number;
+  artistName: string;
+  targetHours: number;
+  targetBid: number;
+  statusId: number;
+  workflowStatus: string;
+  holdReason?: string | null;
+  omitReason?: string | null;
+}
+
+export interface UnifiedReviewQueueItem {
+  assignmentId: number | null;
+  taskId: number;
+  taskCode: string;
+  taskName: string;
+  shotId: number;
+  shotCode: string;
+  reel?: string | null;
+  sequence?: string | null;
+  projectId: number;
+  projectCode?: string | null;
+  projectName: string;
+  stageId: number;
+  stageName: string;
+  assignedUserId?: number | null;
+  assignedArtistName?: string | null;
+  leadNames?: string | null;
+  statusId: number;
+  statusName: string;
+  workflowStatus: string;
+  previousWorkflowStatus?: string | null;
+  holdReason?: string | null;
+  omitReason?: string | null;
+  estimatedHours?: number | null;
+  estimatedBid?: number | null;
+  targetHours: number;
+  targetBid: number;
+  actualWorkedHours: number;
+  actualWorkedBid: number;
+  leadKbCount: number;
+  supKbCount: number;
+  legacyInternalKbCount: number;
+  internalKbCount: number;
+  clientKbCount: number;
+  reviewId?: number | null;
+  submissionDate?: string | null;
+  submissionRemarks?: string | null;
+  latestReviewerName?: string | null;
+  latestReviewStatus?: string | null;
+  latestClientSubmissionId?: number | null;
+  latestClientId?: number | null;
+  latestClientName?: string | null;
+  latestVersionLabel?: string | null;
+  latestClientStatus?: string | null;
+  taskAssignments: UnifiedReviewQueueAssignment[];
+  availableActions: string[];
+}
+
+export interface UnifiedReviewQueueResponse {
+  success: boolean;
+  count: number;
+  items: UnifiedReviewQueueItem[];
+  tasks: UnifiedReviewQueueItem[];
+  department?: string | null;
+  stageId?: number | null;
+  isStudioManagement?: boolean;
+  roleContext?: {
+    userId: number;
+    fullName?: string;
+    roleName: string;
+    stageId?: number | null;
+    isSuperAdmin?: boolean;
+    isProduction?: boolean;
+    isSupervisorQc?: boolean;
+    isLead?: boolean;
+    isArtist?: boolean;
+  };
+}
+
+export interface TaskKbHistoryEvent {
+  reworkId: number;
+  taskId: number;
+  shotId?: number | null;
+  assignmentId?: number | null;
+  artistUserId?: number | null;
+  artistName?: string | null;
+  requestedBy?: number | null;
+  issuedByName?: string | null;
+  issuedByRole?: string | null;
+  kbSource: string;
+  reworkRound: number;
+  reason: string;
+  reviewerRemarks?: string | null;
+  previousStatus?: string | null;
+  newStatus?: string | null;
+  clientSubmissionId?: number | null;
+  isCompleted: boolean;
+  requestedDate?: string | null;
+  completedDate?: string | null;
+}
+
+export interface TaskKbHistoryResponse {
+  success: boolean;
+  task: {
+    taskId: number;
+    taskCode: string;
+    taskName: string;
+    shotId: number;
+    shotCode: string;
+    projectName: string;
+    departmentName: string;
+    workflowStatus: string;
+    holdReason?: string | null;
+    omitReason?: string | null;
+  };
+  summary: {
+    leadKbCount: number;
+    supKbCount: number;
+    legacyInternalKbCount: number;
+    totalInternalKbCount: number;
+    clientKbCount: number;
+  };
+  events: TaskKbHistoryEvent[];
+  reviews: Array<{
+    reviewId: number;
+    assignmentId?: number | null;
+    reviewStage?: string | null;
+    reviewStatus: string;
+    reviewerName?: string | null;
+    artistName?: string | null;
+    rating?: number | null;
+    remarks?: string | null;
+    reviewDate?: string | null;
+    previousWorkflowStatus?: string | null;
+    newWorkflowStatus?: string | null;
+  }>;
+  clientSubmissions: Array<{
+    submissionId: number;
+    clientId?: number | null;
+    clientName?: string | null;
+    versionLabel?: string | null;
+    deliveryReference?: string | null;
+    clientStatus: string;
+    submittedDate?: string | null;
+    reviewedDate?: string | null;
+    feedbackRemarks?: string | null;
+  }>;
+  workflowAudit: Array<{
+    auditId: number;
+    assignmentId?: number | null;
+    actionName: string;
+    previousStatus?: string | null;
+    newStatus: string;
+    actorName?: string | null;
+    actorRole?: string | null;
+    remarks?: string | null;
+    actionAt?: string | null;
+  }>;
+}
 
 export interface TaskReviewItem {
   reviewId: number;

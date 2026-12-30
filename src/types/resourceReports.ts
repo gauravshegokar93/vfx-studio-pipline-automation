@@ -2,7 +2,6 @@ export type ResourceReportType =
   | 'resource-utilization'
   | 'artist-efficiency'
   | 'shot-utilization'
-  | 'date-utilization'
   | 'show-utilization'
   | 'batch-utilization';
 
@@ -103,6 +102,7 @@ export interface ReportWindowMeta {
   periodEnd: string;
   availStart: string;
   availEnd: string;
+  studioWorkingDays?: number;
   availabilityMode: AvailabilityMode;
   asOfDate: string;
   isTruncatedToMtd: boolean;
@@ -133,42 +133,20 @@ export interface ReportPagination {
   totalPages: number;
 }
 
-// 1. Overall Resource Utilization
-export interface ResourceUtilizationItem {
-  stageId: number | null;
-  departmentId: number | null;
-  departmentName: string;
-  projectId: number;
-  projectCode: string;
-  projectName: string;
-  totalDailyAvailabilityBid: number;
-  assignedBid: number;
-  utilizedBid: number;
-  remainingBid: number;
-  bidUtilizationPct: number | null;
-  capacityUtilizationPct: number | null;
-  isOverUtilized: boolean;
-  overUtilizationIndicator: 'OVER_UTILIZED' | 'WITHIN_BID';
-  assignedTaskCount: number;
-  assignedArtistCount: number;
-  activeWorkedArtists: number;
+// 1. Overall Resource Utilization (Excel-style Sum of Daily Pivot)
+export interface SumOfDailyColumnDef {
+  key: string;
+  label: string;
+  kind: 'project' | 'lead' | 'leave' | 'unavailable';
+  projectCode?: string;
+  tracked: boolean;
+  sourceNote?: string;
 }
 
-export interface ResourceUtilizationDeptGroup {
-  stageId: number | null;
-  departmentId: number | null;
+export interface SumOfDailyDeptRow {
   departmentName: string;
-  totalDailyAvailabilityBid: number;
-  eligibleArtistsCount: number;
-  approvedLeaveDays: number;
-  assignedBid: number;
-  utilizedBid: number;
-  remainingBid: number;
-  bidUtilizationPct: number | null;
-  capacityUtilizationPct: number | null;
-  unusedCapacityBid: number;
-  isOverUtilized: boolean;
-  projects: ResourceUtilizationItem[];
+  values: Record<string, number>;
+  grandTotal: number;
 }
 
 export interface ResourceUtilizationResponse {
@@ -178,25 +156,23 @@ export interface ResourceUtilizationResponse {
   rolePopulation: RolePopulation;
   window: ReportWindowMeta;
   pagination: ReportPagination;
+  aggregationLabel: string;
+  columns: SumOfDailyColumnDef[];
+  rows: SumOfDailyDeptRow[];
   grandTotal: {
-    totalDailyAvailabilityBid: number;
-    assignedBid: number;
-    utilizedBid: number;
-    remainingBid: number;
-    bidUtilizationPct: number | null;
-    capacityUtilizationPct: number | null;
-    unusedCapacityBid: number;
-    isOverUtilized: boolean;
-    overUtilizedProjectRows: number;
-    nonProductive: {
-      approvedLeaveDays: number;
-      breakHours: number;
-      idleHours: number;
-      training: TrainingStatusMeta;
-    };
+    values: Record<string, number>;
+    grandTotal: number;
   };
-  departmentSubtotals: ResourceUtilizationDeptGroup[];
-  items: ResourceUtilizationItem[];
+  unavailableCategories: Array<{
+    key: string;
+    label: string;
+    reason: string;
+  }>;
+  unmappedProjects?: Array<{
+    projectCode: string;
+    projectName: string;
+    dailySum: number;
+  }>;
 }
 
 // 2. Artist Monthly Efficiency
@@ -209,8 +185,9 @@ export interface ArtistEfficiencyItem {
   departmentName: string;
   leadName: string;
   workingDays: number;
-  approvedLeaveDays: number;
+  approvedLeaveDays: number | null;
   totalDailyAvailabilityBid: number;
+  sumOfDaily?: number;
   assignedBid: number;
   utilizedBid: number;
   remainingBid: number;
@@ -220,6 +197,7 @@ export interface ArtistEfficiencyItem {
   completedTasksCount: number;
   capacityUtilizationPct: number | null;
   efficiencyPct: number | null;
+  completedEfficiencyPct?: number | null;
   unusedCapacityBid: number;
   isOverUtilized: boolean;
   hasUnusedCapacity: boolean;
@@ -259,14 +237,16 @@ export interface ArtistEfficiencyResponse {
   reportType: 'artist-efficiency';
   scope: ReportScopeLevel;
   rolePopulation: RolePopulation;
+  leaveTrackingAvailable?: boolean;
   window: ReportWindowMeta;
   training: TrainingStatusMeta;
   pagination: ReportPagination;
   grandTotal: {
     artistCount: number;
     workingDays: number;
-    approvedLeaveDays: number;
+    approvedLeaveDays: number | null;
     totalDailyAvailabilityBid: number;
+    sumOfDaily?: number;
     assignedBid: number;
     utilizedBid: number;
     remainingBid: number;
@@ -274,6 +254,7 @@ export interface ArtistEfficiencyResponse {
     completedWorkUtilizedBid: number;
     capacityUtilizationPct: number | null;
     efficiencyPct: number | null;
+    completedEfficiencyPct?: number | null;
     overUtilizedArtistsCount: number;
     unusedCapacityArtistsCount: number;
     breakHours: number;
@@ -338,102 +319,6 @@ export interface ShotUtilizationResponse {
     overUtilizedShotsCount: number;
   };
   items: ShotUtilizationItem[];
-}
-
-// 4. Date-wise Utilization
-export interface DateProjectColumn {
-  projectId: number;
-  projectCode: string;
-  projectName: string;
-  utilizedBid: number;
-  assignedBid?: number;
-}
-
-export interface DatePivotRow {
-  stageId: number | null;
-  departmentName: string;
-  dailyAvailabilityBid: number;
-  approvedLeaveBid: number;
-  breakBid: number;
-  idleBid: number;
-  breakHours: number;
-  idleHours: number;
-  training: TrainingStatusMeta;
-  assignedBid: number;
-  utilizedBid: number;
-  remainingBid: number;
-  capacityUtilizationPct: number | null;
-  projectCells: Record<string, {
-    projectId: number;
-    projectCode: string;
-    assignedBid: number;
-    utilizedBid: number;
-    remainingBid: number;
-    isOverUtilized: boolean;
-  }>;
-  drillDown: Array<{
-    projectId: number;
-    projectCode: string;
-    projectName: string;
-    assignedBid: number;
-    utilizedBid: number;
-    remainingBid: number;
-    artists: Array<{
-      artistId: number;
-      artistName: string;
-      assignedBid: number;
-      utilizedBid: number;
-      remainingBid: number;
-    }>;
-  }>;
-}
-
-export interface DatePeriodItem {
-  periodKey: string;
-  periodType: DatePeriodType;
-  assignedBid: number;
-  utilizedBid: number;
-  remainingBid: number;
-  breakHours: number;
-  idleHours: number;
-  departments: Array<{
-    departmentName: string;
-    stageId: number | null;
-    assignedBid: number;
-    utilizedBid: number;
-    remainingBid: number;
-    projects: Array<{
-      projectId: number;
-      projectCode: string;
-      assignedBid: number;
-      utilizedBid: number;
-      remainingBid: number;
-    }>;
-  }>;
-}
-
-export interface DateUtilizationResponse {
-  success: boolean;
-  reportType: 'date-utilization';
-  scope: ReportScopeLevel;
-  rolePopulation: RolePopulation;
-  periodType: DatePeriodType;
-  window: ReportWindowMeta;
-  pagination: ReportPagination;
-  projectColumns: DateProjectColumn[];
-  grandTotal: {
-    dailyAvailabilityBid: number;
-    assignedBid: number;
-    utilizedBid: number;
-    remainingBid: number;
-    capacityUtilizationPct: number | null;
-    approvedLeaveBid: number;
-    breakHours: number;
-    idleHours: number;
-    training: TrainingStatusMeta;
-  };
-  departmentPivot: DatePivotRow[];
-  items: DatePeriodItem[];
 }
 
 // 5. Show-wise Utilization
@@ -588,6 +473,5 @@ export type AnyResourceReportResponse =
   | ResourceUtilizationResponse
   | ArtistEfficiencyResponse
   | ShotUtilizationResponse
-  | DateUtilizationResponse
   | ShowUtilizationResponse
   | BatchUtilizationResponse;

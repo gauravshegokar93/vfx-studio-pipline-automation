@@ -112,16 +112,34 @@ if (!Boolean(user.IsActive)) {
     const refreshToken = signRefreshToken(user);
 
     // Store session
-    await pool.request()
+    const ua = String(req.headers['user-agent'] || '');
+    const ip = String(req.ip || '');
+    const sessRes = await pool.request()
       .input('UserId', sql.BigInt, user.UserId)
       .input('RefreshToken', sql.NVarChar(4000), refreshToken)
       .input('ExpiresAt', sql.DateTime2, new Date(Date.now() + 30 * 24 * 60 * 60 * 1000))
-      .input('UserAgent', sql.NVarChar(500), req.headers['user-agent'] || '')
-      .input('IPAddress', sql.NVarChar(100), req.ip || '')
+      .input('UserAgent', sql.NVarChar(500), ua.slice(0, 500))
+      .input('IPAddress', sql.NVarChar(100), ip.slice(0, 100))
       .query(`
         INSERT INTO UserSessions(UserId, RefreshToken, ExpiresAt, UserAgent, IPAddress)
+        OUTPUT INSERTED.SessionId
         VALUES(@UserId, @RefreshToken, @ExpiresAt, @UserAgent, @IPAddress);
       `);
+
+    try {
+      const insertedSessionId = sessRes.recordset?.[0]?.SessionId;
+      await pool.request()
+        .input('UserID', sql.BigInt, user.UserId)
+        .input('IPAddress', sql.VarChar(100), ip.slice(0, 100))
+        .input('BrowserName', sql.VarChar(200), ua.slice(0, 200))
+        .input('SessionID', sql.VarChar(200), insertedSessionId ? String(insertedSessionId) : '')
+        .query(`
+          INSERT INTO LoginHistory (UserID, LoginDateTime, IPAddress, BrowserName, SessionID, LoginStatus, CreatedDate)
+          VALUES (@UserID, GETDATE(), @IPAddress, @BrowserName, @SessionID, 'Active', GETDATE());
+        `);
+    } catch (lhErr) {
+      console.error('[authController.login] LoginHistory insert warning:', lhErr.message);
+    }
 
     return res.json({
       success: true,

@@ -7,6 +7,7 @@ import { Badge } from '@/components/ui/badge';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Activity, Clock, Briefcase, AlertCircle, BarChart3, ListTodo, History, CheckCircle2, AlertTriangle, PlayCircle, PauseCircle, ChevronRight, UserCircle } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { formatComplexity, getComplexityBadgeClass } from '@/lib/complexity';
 import { apiClient } from '@/services/apiClient';
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, ResponsiveContainer } from 'recharts';
 
@@ -120,12 +121,9 @@ export default function EmployeePerformanceDrawer({ artistId, onClose }: Props) 
                             <div key={i} className="flex justify-between items-center bg-sidebar-accent/30 p-2 rounded-lg border border-sidebar-border">
                               <Badge variant="outline" className={cn(
                                 "uppercase text-[10px] font-bold",
-                                c.complexity?.toLowerCase().includes('hard') ? "text-red-400 border-red-400/30 bg-red-400/10" :
-                                c.complexity?.toLowerCase().includes('mid') ? "text-yellow-400 border-yellow-400/30 bg-yellow-400/10" :
-                                c.complexity?.toLowerCase().includes('easy') ? "text-green-400 border-green-400/30 bg-green-400/10" :
-                                "text-blue-400 border-blue-400/30 bg-blue-400/10"
+                                getComplexityBadgeClass(c.complexity)
                               )}>
-                                {c.complexity || 'UNKNOWN-DB'}
+                                {formatComplexity(c.complexity)}
                               </Badge>
                               <span className="font-mono text-sm font-bold">{c.taskCount} tasks</span>
                             </div>
@@ -225,12 +223,9 @@ export default function EmployeePerformanceDrawer({ artistId, onClose }: Props) 
                                 <TableCell>
                                   <Badge variant="outline" className={cn(
                                     "uppercase text-[9px] font-bold",
-                                    t.complexity?.toLowerCase().includes('hard') ? "text-red-400 border-red-400/30 bg-red-400/10" :
-                                    t.complexity?.toLowerCase().includes('mid') ? "text-yellow-400 border-yellow-400/30 bg-yellow-400/10" :
-                                    t.complexity?.toLowerCase().includes('easy') ? "text-green-400 border-green-400/30 bg-green-400/10" :
-                                    "text-blue-400 border-blue-400/30 bg-blue-400/10"
+                                    getComplexityBadgeClass(t.complexity)
                                   )}>
-                                    {t.complexity || 'UNKNOWN-DB'}
+                                    {formatComplexity(t.complexity)}
                                   </Badge>
                                 </TableCell>
                                 <TableCell className="text-right font-mono text-xs">{formattedBid(t.targetBid)}</TableCell>
@@ -283,12 +278,9 @@ export default function EmployeePerformanceDrawer({ artistId, onClose }: Props) 
                               <TableCell>
                                 <Badge variant="outline" className={cn(
                                   "uppercase text-[9px] font-bold",
-                                  t.complexity?.toLowerCase().includes('hard') ? "text-red-400 border-red-400/30 bg-red-400/10" :
-                                  t.complexity?.toLowerCase().includes('mid') ? "text-yellow-400 border-yellow-400/30 bg-yellow-400/10" :
-                                  t.complexity?.toLowerCase().includes('easy') ? "text-green-400 border-green-400/30 bg-green-400/10" :
-                                  "text-blue-400 border-blue-400/30 bg-blue-400/10"
+                                  getComplexityBadgeClass(t.complexity)
                                 )}>
-                                  {t.complexity || 'Unknown'}
+                                  {formatComplexity(t.complexity)}
                                 </Badge>
                               </TableCell>
                               <TableCell className="text-xs">{t.status}</TableCell>
@@ -390,12 +382,9 @@ export default function EmployeePerformanceDrawer({ artistId, onClose }: Props) 
                         <div>
                           <Badge variant="outline" className={cn(
                                 "uppercase text-[9px] font-bold",
-                                selectedTask.complexity?.toLowerCase().includes('hard') ? "text-red-400 border-red-400/30 bg-red-400/10" :
-                                selectedTask.complexity?.toLowerCase().includes('mid') ? "text-yellow-400 border-yellow-400/30 bg-yellow-400/10" :
-                                selectedTask.complexity?.toLowerCase().includes('easy') ? "text-green-400 border-green-400/30 bg-green-400/10" :
-                                "text-blue-400 border-blue-400/30 bg-blue-400/10"
+                                getComplexityBadgeClass(selectedTask.complexity)
                               )}>
-                            {selectedTask.complexity || 'Check Main View'}
+                            {formatComplexity(selectedTask.complexity)}
                           </Badge>
                         </div>
                       </div>

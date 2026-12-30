@@ -29,9 +29,7 @@ const securedResourceReport = (handler) =>
       'Project Manager',
       'Department Supervisor',
       'Team Lead',
-      'Lead',
-      'Artist',
-      'QC Artist'
+      'Lead'
     ],
     handler
   );
@@ -88,9 +86,17 @@ async function getResourceUtilization(req, res) {
 
 async function getArtistEfficiency(req, res) {
   try {
-    const filters = parseAndValidateFilters(req.query, { defaultToCurrentMonth: true });
-    const pagination = normalizePagination(req.query, 50, 200);
-    const includeMonthlyComparison = String(req.query?.includeComparison || 'true').toLowerCase() !== 'false';
+    const q = { ...(req.query || {}) };
+    if (q.date && !q.startDate && !q.endDate) {
+      q.startDate = q.date;
+      q.endDate = q.date;
+    }
+    if ((q.date || (q.dateRange === 'custom' && q.startDate && q.endDate)) && !q.availabilityMode) {
+      q.availabilityMode = 'full_month';
+    }
+    const filters = parseAndValidateFilters(q, { defaultDateRange: 'all' });
+    const pagination = normalizePagination(req.query, 100, 500);
+    const includeMonthlyComparison = String(req.query?.includeComparison || 'false').toLowerCase() === 'true';
     const pool = await sql.connect(config);
     const scope = await resolveResourceReportScope(pool, req.user, filters);
     const data = await getArtistEfficiencyReport({ filters, scope, pagination, includeMonthlyComparison });
@@ -160,12 +166,15 @@ async function getBatchUtilization(req, res) {
 
 function getExportFilterDefaults(reportType, query) {
   const q = { ...(query || {}) };
-  if (reportType === 'date-utilization' && q.date && !q.startDate && !q.endDate) {
+  if ((reportType === 'date-utilization' || reportType === 'artist-efficiency') && q.date && !q.startDate && !q.endDate) {
     q.startDate = q.date;
     q.endDate = q.date;
   }
   if (reportType === 'artist-efficiency') {
-    return parseAndValidateFilters(q, { defaultToCurrentMonth: true });
+    if ((q.date || (q.dateRange === 'custom' && q.startDate && q.endDate)) && !q.availabilityMode) {
+      q.availabilityMode = 'full_month';
+    }
+    return parseAndValidateFilters(q, { defaultDateRange: 'all' });
   }
   if (reportType === 'date-utilization') {
     return parseAndValidateFilters(q, { defaultDateRange: 'this_month', defaultPeriodType: 'daily' });

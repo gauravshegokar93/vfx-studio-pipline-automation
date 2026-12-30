@@ -4,6 +4,7 @@ import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import { useAuth } from '@/context/AuthContext';
 import { formatDateLocal } from '@/lib/formatTime';
+import { formatComplexity, getComplexityBadgeClass } from '@/lib/complexity';
 import { DashboardLayout } from '@/components/layout/DashboardLayout';
 import {
   analyticsService,
@@ -52,21 +53,45 @@ import {
   ChevronRight,
   PieChart as PieIcon,
   Activity,
-  UserCheck
+  UserCheck,
+  Coffee,
+  PauseCircle
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { ReviewPerformanceSection } from '@/components/analytics/ReviewPerformanceSection';
+import { usePersistentPageState, useScrollRestoration } from '@/hooks/usePersistentPageState';
 
 export default function AnalyticsPage() {
   const router = useRouter();
 
-  // Filters State
-  const [projectId, setProjectId] = useState<string>('all');
-  const [stageId, setStageId] = useState<string>('all');
-  const [artistId, setArtistId] = useState<string>('all');
-  const [dateRange, setDateRange] = useState<string>('all');
-  const [complexity, setComplexity] = useState<string>('all');
-  const [startDate, setStartDate] = useState<string>('');
-  const [endDate, setEndDate] = useState<string>('');
+  // Filters State (persisted per tab & synced to URL)
+  const {
+    state: filterState,
+    updateFields: updateFilterState,
+    resetState: resetFilterState,
+    hydrated,
+  } = usePersistentPageState({
+    pageKey: '/analytics',
+    urlKeys: ['projectId', 'stageId', 'artistId', 'dateRange', 'complexity'],
+    defaults: {
+      projectId: 'all',
+      stageId: 'all',
+      artistId: 'all',
+      dateRange: 'all',
+      complexity: 'all',
+      startDate: '',
+      endDate: '',
+    },
+  });
+
+  const { projectId, stageId, artistId, dateRange, complexity, startDate, endDate } = filterState;
+  const setProjectId = (val: string) => updateFilterState({ projectId: val });
+  const setStageId = (val: string) => updateFilterState({ stageId: val });
+  const setArtistId = (val: string) => updateFilterState({ artistId: val });
+  const setDateRange = (val: string) => updateFilterState({ dateRange: val });
+  const setComplexity = (val: string) => updateFilterState({ complexity: val });
+  const setStartDate = (val: string) => updateFilterState({ startDate: val });
+  const setEndDate = (val: string) => updateFilterState({ endDate: val });
 
   // Data & UI State
   const [data, setData] = useState<AnalyticsResponse | null>(null);
@@ -74,6 +99,7 @@ export default function AnalyticsPage() {
   const [error, setError] = useState<string | null>(null);
 
   const fetchAnalytics = useCallback(async () => {
+    if (!hydrated) return;
     setLoading(true);
     setError(null);
     try {
@@ -97,11 +123,16 @@ export default function AnalyticsPage() {
     } finally {
       setLoading(false);
     }
-  }, [projectId, stageId, artistId, complexity, dateRange, startDate, endDate]);
+  }, [hydrated, projectId, stageId, artistId, complexity, dateRange, startDate, endDate]);
 
   useEffect(() => {
     fetchAnalytics();
   }, [fetchAnalytics]);
+
+  useScrollRestoration({
+    pageKey: '/analytics',
+    isReady: hydrated && !loading && data !== null,
+  });
 
   const kpis = data?.kpis;
   const options = data?.options;
@@ -258,15 +289,7 @@ export default function AnalyticsPage() {
                 <Button
                   variant="ghost"
                   size="sm"
-                  onClick={() => {
-                    setProjectId('all');
-                    setStageId('all');
-                    setArtistId('all');
-                    setComplexity('all');
-                    setDateRange('all');
-                    setStartDate('');
-                    setEndDate('');
-                  }}
+                  onClick={() => resetFilterState()}
                   className="h-9 text-xs text-muted-foreground hover:text-white"
                 >
                   Clear Filters
@@ -348,6 +371,40 @@ export default function AnalyticsPage() {
               <Card className="bg-card border-sidebar-border p-4 flex flex-col justify-between shadow-lg">
                 <p className="text-[10px] font-bold text-muted-foreground uppercase">Remaining Bid</p>
                 <h3 className="text-2xl font-headline font-bold text-amber-400 mt-1">{kpis?.remainingBid} Bid</h3>
+              </Card>
+            </div>
+
+            {/* WORK VS BREAK VS IDLE HOURS KPI STRIP */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <Card className="bg-card border-sidebar-border p-4 flex items-center justify-between shadow-lg">
+                <div>
+                  <p className="text-[10px] font-bold text-emerald-400 uppercase">Total Working Hours</p>
+                  <h3 className="text-2xl font-headline font-bold text-emerald-400 mt-1">
+                    {(kpis?.totalWorkingHours ?? 0).toFixed(2)} hrs
+                  </h3>
+                  <p className="text-[10px] text-muted-foreground mt-1">Actual task timer hours (TimeLog)</p>
+                </div>
+                <Clock className="w-6 h-6 text-emerald-400/70" />
+              </Card>
+              <Card className="bg-card border-sidebar-border p-4 flex items-center justify-between shadow-lg">
+                <div>
+                  <p className="text-[10px] font-bold text-amber-400 uppercase">Total Break Hours</p>
+                  <h3 className="text-2xl font-headline font-bold text-amber-400 mt-1">
+                    {(kpis?.totalBreakHours ?? 0).toFixed(2)} hrs
+                  </h3>
+                  <p className="text-[10px] text-muted-foreground mt-1">Excluded from Utilized Bid</p>
+                </div>
+                <Coffee className="w-6 h-6 text-amber-400/70" />
+              </Card>
+              <Card className="bg-card border-sidebar-border p-4 flex items-center justify-between shadow-lg">
+                <div>
+                  <p className="text-[10px] font-bold text-orange-400 uppercase">Total Idle Hours</p>
+                  <h3 className="text-2xl font-headline font-bold text-orange-400 mt-1">
+                    {(kpis?.totalIdleHours ?? 0).toFixed(2)} hrs
+                  </h3>
+                  <p className="text-[10px] text-muted-foreground mt-1">Manual Idle sessions only</p>
+                </div>
+                <PauseCircle className="w-6 h-6 text-orange-400/70" />
               </Card>
             </div>
 
@@ -611,6 +668,9 @@ export default function AnalyticsPage() {
                       <th className="p-4 text-right">Assigned Bid</th>
                       <th className="p-4 text-right">Utilized Bid</th>
                       <th className="p-4 text-right">Remaining Bid</th>
+                      <th className="p-4 text-right">Work Hrs</th>
+                      <th className="p-4 text-right">Break Hrs</th>
+                      <th className="p-4 text-right">Idle Hrs</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-sidebar-border/50 font-medium">
@@ -638,18 +698,23 @@ export default function AnalyticsPage() {
                         <td className="p-4 text-center text-[10px] font-mono">
                           <div className="flex flex-wrap gap-1 justify-center">
                             {(() => {
-                              const comps = (a.taskComplexities || '').split(',').filter(Boolean);
+                              const comps = (a.taskComplexities || '').split(',').map((c) => formatComplexity(c)).filter(Boolean);
                               const counts = comps.reduce((acc: Record<string, number>, c: string) => {
                                 acc[c] = (acc[c] || 0) + 1;
                                 return acc;
                               }, {});
-                              return Object.entries(counts).map(([comp, count], i) => (
+                              const entries = Object.entries(counts);
+                              if (entries.length === 0) {
+                                return (
+                                  <Badge variant="outline" className={getComplexityBadgeClass(null)}>
+                                    Not Set
+                                  </Badge>
+                                );
+                              }
+                              return entries.map(([comp, count], i) => (
                                 <Badge key={i} variant="outline" className={cn(
                                   "uppercase text-[9px] font-bold px-1 py-0",
-                                  comp.toLowerCase().includes('hard') ? "text-red-400 border-red-400/30 bg-red-400/10" :
-                                  comp.toLowerCase().includes('mid') ? "text-yellow-400 border-yellow-400/30 bg-yellow-400/10" :
-                                  comp.toLowerCase().includes('easy') ? "text-green-400 border-green-400/30 bg-green-400/10" :
-                                  "text-blue-400 border-blue-400/30 bg-blue-400/10"
+                                  getComplexityBadgeClass(comp)
                                 )}>
                                   {count > 1 ? `${count}x ` : ''}{comp}
                                 </Badge>
@@ -660,12 +725,52 @@ export default function AnalyticsPage() {
                         <td className="p-4 text-right font-bold text-yellow-400 font-mono">{a.targetBid} Bid</td>
                         <td className="p-4 text-right font-bold text-emerald-400 font-mono">{a.actualBid} Bid</td>
                         <td className="p-4 text-right font-bold text-crimson font-mono">{a.remainingBid} Bid</td>
+                        <td className="p-4 text-right font-mono text-emerald-300">{(a.workingHours ?? 0).toFixed(2)}h</td>
+                        <td className="p-4 text-right font-mono text-amber-300">{(a.breakHours ?? 0).toFixed(2)}h</td>
+                        <td className="p-4 text-right font-mono text-orange-300">{(a.idleHours ?? 0).toFixed(2)}h</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </CardContent>
             </Card>
+
+            {/* DEPARTMENT WORKING / BREAK / IDLE BREAKDOWN */}
+            {data.departmentBreakIdle && data.departmentBreakIdle.length > 0 && (
+              <Card className="bg-card border-sidebar-border shadow-2xl">
+                <CardHeader>
+                  <CardTitle className="text-white font-headline flex items-center gap-2">
+                    <Clock className="w-5 h-5 text-amber-400" />
+                    Department Time Breakdown (Working vs Break vs Idle)
+                  </CardTitle>
+                  <CardDescription>
+                    Departmental hours aggregated across the active filter and date selection.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="p-0 overflow-x-auto">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead>
+                      <tr className="bg-sidebar border-b border-sidebar-border text-muted-foreground uppercase text-[10px] font-bold">
+                        <th className="p-4">Department</th>
+                        <th className="p-4 text-right">Working Hours</th>
+                        <th className="p-4 text-right">Break Hours</th>
+                        <th className="p-4 text-right">Idle Hours</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-sidebar-border/50 font-medium">
+                      {data.departmentBreakIdle.map((d) => (
+                        <tr key={d.departmentName} className="hover:bg-sidebar-accent/30 transition-colors">
+                          <td className="p-4 font-bold text-white">{d.departmentName}</td>
+                          <td className="p-4 text-right font-mono text-emerald-300 font-bold">{d.workingHours.toFixed(2)}h</td>
+                          <td className="p-4 text-right font-mono text-amber-300 font-bold">{d.breakHours.toFixed(2)}h</td>
+                          <td className="p-4 text-right font-mono text-orange-300 font-bold">{d.idleHours.toFixed(2)}h</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </CardContent>
+              </Card>
+            )}
 
             {/* 11. REVIEW / REWORK ANALYTICS & QUEUE METRICS */}
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
@@ -910,6 +1015,15 @@ export default function AnalyticsPage() {
 
           </div>
         )}
+
+        <ReviewPerformanceSection
+          defaultProjectId={projectId}
+          defaultStageId={stageId}
+          defaultArtistId={artistId}
+          defaultDateRange={dateRange}
+          defaultStartDate={startDate}
+          defaultEndDate={endDate}
+        />
 
       </div>
     </DashboardLayout>

@@ -1,5 +1,6 @@
 const { sql, config } = require('../config/db');
 const { hasWorkStatusTable } = require('./workStatusService');
+const { getUsersLeaveCoverageForDate } = require('./leaveHolidayService');
 
 const HEARTBEAT_INTERVAL_SEC = parseInt(process.env.MONITOR_HEARTBEAT_SEC || '45', 10);
 const STALE_SESSION_TIMEOUT_SEC = parseInt(process.env.MONITOR_STALE_TIMEOUT_SEC || '120', 10);
@@ -648,8 +649,39 @@ async function getMonitoringOverview(scope, queryParams = {}) {
     pool.request().query(`SELECT ProjectId AS id, ProjectCode AS projectCode, ProjectName AS projectName FROM ProjectMaster ORDER BY ProjectName ASC`)
   ]);
 
+  const rowUserIds = Array.from(
+    new Set((result.recordset || []).map(r => Number(r.userId)).filter(id => Number.isFinite(id) && id > 0))
+  );
+  let leaveCoverageMap = new Map();
+  let holidaySummary = null;
+  try {
+    const covRes = await getUsersLeaveCoverageForDate(pool, rowUserIds);
+    leaveCoverageMap = covRes.coverageMap || new Map();
+    if (covRes.holidayInfo) {
+      holidaySummary = {
+        holidayNames: covRes.holidayInfo.holidayNames,
+        firstHalf: covRes.holidayInfo.firstHalf,
+        secondHalf: covRes.holidayInfo.secondHalf
+      };
+    }
+  } catch (leaveErr) {
+    console.warn('[artistMonitoringService] Non-fatal leave coverage lookup:', leaveErr?.message);
+  }
+
   // Shape rows & compute Bid formulas cleanly
   let rows = (result.recordset || []).map(r => {
+    const userCov = leaveCoverageMap.get(Number(r.userId));
+    const userLeave = userCov?.onLeave
+      ? {
+          leaveId: userCov.leaves?.[0]?.leaveId ? Number(userCov.leaves[0].leaveId) : null,
+          leaveType: userCov.leaves?.[0]?.leaveType || 'Leave',
+          dayPortion: userCov.dayPortion,
+          dayPortionLabel: userCov.dayPortionLabel,
+          isFullDay: userCov.dayPortion === 'FULL_DAY',
+          startDate: userCov.leaves?.[0]?.startDate || userCov.date,
+          endDate: userCov.leaves?.[0]?.endDate || userCov.date
+        }
+      : null;
     const estBid = Number((Number(r.estimatedHours || 0) / 8.0).toFixed(2));
     const tgtBid = Number((Number(r.targetHours || 0) / 8.0).toFixed(2));
     const actHrs = Number(Number(r.actualWorkingHours || 0).toFixed(2));
@@ -727,6 +759,14 @@ async function getMonitoringOverview(scope, queryParams = {}) {
             workStatusDurationSeconds: durSec
           };
         }
+        if (userLeave?.isFullDay) {
+          return {
+            workStatus: 'On Leave',
+            workStatusCode: 'ON_LEAVE',
+            workStatusStartedAt: null,
+            workStatusDurationSeconds: 0
+          };
+        }
         return {
           workStatus: 'Offline',
           workStatusCode: 'OFFLINE',
@@ -734,6 +774,8 @@ async function getMonitoringOverview(scope, queryParams = {}) {
           workStatusDurationSeconds: 0
         };
       })(),
+      leaveToday: userLeave,
+      holidayToday: holidaySummary,
       todayBreakSeconds: Number(r.todayBreakSeconds || 0),
       todayIdleSeconds: Number(r.todayIdleSeconds || 0)
     };
@@ -776,6 +818,7 @@ async function getMonitoringOverview(scope, queryParams = {}) {
     workingArtists: rows.filter(r => r.workStatusCode === 'WORKING').length,
     onBreakArtists: rows.filter(r => r.workStatusCode === 'BREAK').length,
     idleArtists: rows.filter(r => r.workStatusCode === 'IDLE').length,
+    onLeaveArtists: rows.filter(r => Boolean(r.leaveToday)).length,
     totalTodayBreakSeconds: rows.reduce((s, r) => s + r.todayBreakSeconds, 0),
     totalTodayIdleSeconds: rows.reduce((s, r) => s + r.todayIdleSeconds, 0),
     totalTasksAssigned: rows.reduce((s, r) => s + r.totalAssignments, 0),

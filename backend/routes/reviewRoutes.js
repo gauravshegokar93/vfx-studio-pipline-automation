@@ -3,7 +3,53 @@ const router = express.Router();
 const authMiddleware = require('../middleware/authMiddleware');
 const { sql, config } = require('../config/db');
 const { logTaskHistory, createNotification } = require('../utils/historyHelper');
+const { syncTaskMasterStatusInTx } = require('../utils/taskStatusHelper');
+const { recordWorkflowAuditInTx, coarseStatusIdToDefaultWorkflow } = require('../utils/taskWorkflowHelper');
+const unifiedReviewWorkflowService = require('../services/unifiedReviewWorkflowService');
+const clientWorkflowService = require('../services/clientWorkflowService');
+
 const REVIEWER_ROLES = ['Super Admin', 'Admin', 'Production Head', 'Department Supervisor', 'Team Lead', 'QC Artist', 'Lead'];
+const STUDIO_MANAGEMENT_ROLES = ['Super Admin', 'Admin', 'Production Head', 'Project Manager'];
+
+// Helper: Determine Lead department and mapped workflow stage
+async function getLeadDepartment(pool, reqUser) {
+  if (!reqUser) return null;
+  const isLead = ['Team Lead', 'Lead', 'Department Supervisor', 'QC Artist'].includes(reqUser.roleName);
+  if (!isLead) return null;
+
+  let deptName = reqUser.departmentName;
+  let deptId = reqUser.departmentId;
+
+  if ((!deptName || !deptId) && reqUser.userId) {
+    try {
+      const res = await pool.request()
+        .input('UserId', sql.BigInt, reqUser.userId)
+        .query(`
+          SELECT dm.DepartmentId, dm.DepartmentName
+          FROM UserMaster um
+          LEFT JOIN DepartmentMaster dm ON um.HomeDepartmentId = dm.DepartmentId
+          WHERE um.UserId = @UserId
+        `);
+      if (res.recordset.length > 0) {
+        deptId = res.recordset[0].DepartmentId;
+        deptName = res.recordset[0].DepartmentName;
+      }
+    } catch (e) {
+      console.error('[getLeadDepartment] Error fetching dept:', e);
+    }
+  }
+
+  let stageId = null;
+  const cleanName = (deptName || '').trim().toLowerCase();
+  const numericDeptId = Number(deptId);
+
+  if (numericDeptId === 9 || cleanName === 'roto') stageId = 1;
+  else if (numericDeptId === 10 || cleanName === 'paint') stageId = 2;
+  else if (numericDeptId === 11 || cleanName === 'comp' || cleanName === 'compositing') stageId = 3;
+  else if (numericDeptId === 12 || cleanName === 'cg') stageId = 4;
+
+  return { deptId, deptName, stageId };
+}
 
 function securedReviewer(handler) {
   return authMiddleware(REVIEWER_ROLES, handler);
@@ -36,6 +82,23 @@ async function submitTaskForReview(req, res) {
     await transaction.begin();
 
     try {
+      // Serialize with Start/Pause operations for this artist using per-artist applock
+      const lockReq = new sql.Request(transaction);
+      lockReq.input('Resource', sql.NVarChar(100), `TIMELOG_USER_${authUserId}`);
+      const lockRes = await lockReq.query(`
+        DECLARE @LockResult INT;
+        EXEC @LockResult = sp_getapplock
+          @Resource = @Resource,
+          @LockMode = 'Exclusive',
+          @LockOwner = 'Transaction',
+          @LockTimeout = 5000;
+        SELECT @LockResult AS lockResult;
+      `);
+      if ((lockRes.recordset?.[0]?.lockResult ?? -1) < 0) {
+        await transaction.rollback();
+        return res.status(409).json({ error: 'CONCURRENT_TIMER_LOCK', message: 'Concurrent timer operation in progress. Please retry.' });
+      }
+
       // 1. Lock and validate TaskAssignment & TaskMaster
       const taskReq = new sql.Request(transaction);
       taskReq.input('TaskId', sql.BigInt, taskId);
@@ -46,9 +109,13 @@ async function submitTaskForReview(req, res) {
           t.TaskID,
           t.TaskCode,
           t.TaskName,
+          t.ShotID,
+          t.WorkflowStageID,
           t.StatusID AS TaskStatusID,
+          t.WorkflowStatus AS TaskWorkflowStatus,
           ta.AssignmentID,
           ta.StatusID AS AssignmentStatusID,
+          ta.WorkflowStatus AS AssignmentWorkflowStatus,
           ta.AssignedBy AS AssignedByUserID,
           st.StatusName AS AssignmentStatusName
         FROM TaskAssignment ta WITH (UPDLOCK, HOLDLOCK)
@@ -65,6 +132,11 @@ async function submitTaskForReview(req, res) {
 
       const assignment = taskRes.recordset[0];
       const statusIdNum = parseInt(assignment.AssignmentStatusID, 10);
+      const currWf = assignment.AssignmentWorkflowStatus || coarseStatusIdToDefaultWorkflow(statusIdNum);
+      if (['HOLD', 'INTERNAL_HOLD', 'OMIT'].includes(currWf)) {
+        await transaction.rollback();
+        return res.status(409).json({ error: 'WORKFLOW_BLOCKED', message: `Task cannot be submitted while in ${currWf} status.` });
+      }
 
       if (statusIdNum === 4 || assignment.AssignmentStatusName === 'Completed') {
         await transaction.rollback();
@@ -101,30 +173,92 @@ async function submitTaskForReview(req, res) {
         WHERE TaskID = @TaskId AND UserID = @UserId AND EndTime IS NULL;
       `);
 
-      // 3. Create TaskReview row ('Submitted')
+      // 3. Create TaskReview row ('Submitted') attributed cleanly to exact AssignmentID
       const reviewReq = new sql.Request(transaction);
       reviewReq.input('TaskId', sql.BigInt, taskId);
+      reviewReq.input('AssignmentId', sql.BigInt, assignment.AssignmentID);
+      reviewReq.input('PrevWf', sql.VarChar(40), currWf);
       reviewReq.input('Remarks', sql.VarChar(500), remarks || 'Submitted for review');
 
       const reviewRes = await reviewReq.query(`
-        INSERT INTO TaskReview (TaskID, ReviewerID, ReviewDate, ReviewStatus, Rating, Remarks)
+        INSERT INTO TaskReview (TaskID, AssignmentID, ReviewerID, ReviewDate, ReviewStatus, ReviewStage, PreviousWorkflowStatus, NewWorkflowStatus, Rating, Remarks)
         OUTPUT INSERTED.ReviewID, INSERTED.ReviewDate
-        VALUES (@TaskId, NULL, GETDATE(), 'Submitted', NULL, @Remarks)
+        VALUES (@TaskId, @AssignmentId, NULL, GETDATE(), 'Submitted', 'LEAD', @PrevWf, 'LEAD_REVIEW', NULL, @Remarks)
       `);
+      const insertedReviewId = Number(reviewRes.recordset[0].ReviewID);
 
-      // 4. Update TaskAssignment.StatusID = 3 (Review)
+      // 4. Update TaskAssignment StatusID = 3 and WorkflowStatus = LEAD_REVIEW
       const updateReq = new sql.Request(transaction);
       updateReq.input('AssignmentId', sql.BigInt, assignment.AssignmentID);
+      updateReq.input('By', sql.BigInt, authUserId);
       await updateReq.query(`
         UPDATE TaskAssignment
-        SET StatusID = 3
+        SET StatusID = 3,
+            WorkflowStatus = 'LEAD_REVIEW',
+            WorkflowUpdatedBy = @By,
+            WorkflowUpdatedAt = GETDATE()
         WHERE AssignmentID = @AssignmentId
       `);
 
-      // 5. Log History & Notify
-      await logTaskHistory(transaction, taskId, statusIdNum, 3, authUserId, remarks || 'Submitted for review');
-      if (assignment.AssignedByUserID) {
-        await createNotification(transaction, assignment.AssignedByUserID, 'REVIEW_SUBMITTED', 'Task Submitted', `Task ${assignment.TaskCode} was submitted for review by an artist.`, taskId);
+      // 4b. Synchronize TaskMaster StatusID & WorkflowStatus with all active assignments on this task
+      const syncRes = await syncTaskMasterStatusInTx(transaction, taskId, authUserId);
+
+      // 5. Log Audit Trail & History
+      await recordWorkflowAuditInTx(transaction, {
+        shotId: assignment.ShotID,
+        taskId,
+        assignmentId: assignment.AssignmentID,
+        actorUserId: authUserId,
+        actorRole: req.user?.roleName || 'Artist',
+        targetArtistUserId: authUserId,
+        actionName: 'SUBMIT_LEAD_REVIEW',
+        previousWorkflowStatus: currWf,
+        newWorkflowStatus: 'LEAD_REVIEW',
+        previousCoarseStatusId: statusIdNum,
+        newCoarseStatusId: 3,
+        reviewId: insertedReviewId,
+        remarks: remarks || 'Submitted for Lead Review'
+      });
+
+      // Notify AssignedBy user + all active Team Leads in the submitting artist's department stage
+      try {
+        const usersToNotify = new Set();
+        if (assignment.AssignedByUserID) {
+          usersToNotify.add(Number(assignment.AssignedByUserID));
+        }
+
+        const leadsReq = new sql.Request(transaction);
+        leadsReq.input('StageId', sql.BigInt, assignment.WorkflowStageID);
+        const leadsRes = await leadsReq.query(`
+          SELECT um.UserId
+          FROM UserMaster um
+          JOIN RoleMaster rm ON um.RoleId = rm.RoleId
+          WHERE rm.RoleName IN ('Team Lead', 'Lead', 'Department Supervisor')
+            AND um.IsActive = 1
+            AND (
+              (um.HomeDepartmentId = 9 AND @StageId = 1) OR
+              (um.HomeDepartmentId = 10 AND @StageId = 2) OR
+              (um.HomeDepartmentId = 11 AND @StageId = 3) OR
+              (um.HomeDepartmentId = 12 AND @StageId = 4)
+            )
+        `);
+
+        if (leadsRes.recordset && leadsRes.recordset.length > 0) {
+          leadsRes.recordset.forEach(lead => usersToNotify.add(Number(lead.UserId)));
+        }
+
+        for (const uid of usersToNotify) {
+          await createNotification(
+            transaction,
+            uid,
+            'REVIEW_SUBMITTED',
+            'Task Submitted',
+            `Task ${assignment.TaskCode} was submitted for review by an artist.`,
+            taskId
+          );
+        }
+      } catch (notifErr) {
+        console.error('[submitTaskForReview] Error notifying leads:', notifErr);
       }
 
       await transaction.commit();
@@ -136,6 +270,9 @@ async function submitTaskForReview(req, res) {
         reviewId: newReview.ReviewID,
         taskId: taskId,
         statusId: 3,
+        reviewStatus: 'Pending',
+        lockReleased: true,
+        taskStatusId: syncRes.newStatusId,
         submissionDate: newReview.ReviewDate
       });
     } catch (txErr) {
@@ -151,76 +288,24 @@ async function submitTaskForReview(req, res) {
 /**
  * 2. GET /api/reviews/queue
  * Fetch all tasks currently in status 3 (Review) for Reviewers.
+ * - Team Leads and Department Supervisors are strictly scoped to their department's workflow stage.
+ * - Studio Management (Super Admin, Admin, Production Head, Project Manager) can view all departments
+ *   and optionally filter by stageId query parameter.
  */
 async function getReviewQueue(req, res) {
   try {
-    const pool = await sql.connect(config);
-    const queueReq = pool.request();
-
-    const result = await queueReq.query(`
-      SELECT
-        ta.TaskID AS taskId,
-        t.TaskCode AS taskCode,
-        t.TaskName AS taskName,
-        ISNULL(t.EstimatedHours, 0) AS estimatedHours,
-        ROUND(ISNULL(t.EstimatedHours, 0) / 8.0, 2) AS estimatedBid,
-        ISNULL(ta.TargetHours, 0) AS targetHours,
-        ROUND(ISNULL(ta.TargetHours, 0) / 8.0, 2) AS targetBid,
-        ta.StatusID AS statusId,
-        ISNULL(st.StatusName, 'Review') AS statusName,
-        w.StageID AS stageId,
-        w.StageName AS stageName,
-        ta.UserID AS assignedUserId,
-        u.FullName AS assignedArtistName,
-        u.Email AS assignedArtistEmail,
-        s.ShotID AS shotId,
-        s.ShotCode AS shotCode,
-        ta.AssignmentID AS reviewId,
-        tr.ReviewDate AS submissionDate,
-        tr.Remarks AS submissionRemarks,
-        ISNULL(tl.ActualWorkedHours, 0.00) AS actualWorkedHours,
-        ROUND(ISNULL(tl.ActualWorkedHours, 0.00) / 8.0, 2) AS actualWorkedBid
-      FROM TaskAssignment ta
-      INNER JOIN TaskMaster t ON ta.TaskID = t.TaskID
-      LEFT JOIN StatusMaster st ON ta.StatusID = st.StatusId
-      LEFT JOIN WorkflowStageMaster w ON t.WorkflowStageID = w.StageId
-      LEFT JOIN UserMaster u ON ta.UserID = u.UserId
-      LEFT JOIN ShotMaster s ON t.ShotID = s.ShotId
-      OUTER APPLY (
-        SELECT TOP 1 ReviewID, ReviewDate, Remarks
-        FROM TaskReview
-        WHERE TaskID = ta.TaskID AND ReviewStatus = 'Submitted'
-        ORDER BY ReviewID DESC
-      ) tr
-      OUTER APPLY (
-        SELECT ROUND(SUM(
-          CASE
-            WHEN EndTime IS NOT NULL THEN HoursWorked
-            ELSE DATEDIFF(SECOND, StartTime, GETDATE()) / 3600.0
-          END
-        ), 2) AS ActualWorkedHours
-        FROM TimeLog
-        WHERE TaskID = ta.TaskID AND UserID = ta.UserID
-      ) tl
-      WHERE ta.StatusID = 3 AND t.IsActive = 1 AND (t.IsDeleted = 0 OR t.IsDeleted IS NULL)
-      ORDER BY tr.ReviewDate DESC, ta.AssignmentID DESC
-    `);
-
-    const tasks = result.recordset || [];
-    const isArtistOrQC = req.user?.roleName === 'Artist' || req.user?.roleName === 'QC Artist';
-    if (isArtistOrQC) {
-      tasks.forEach(t => {
-        t.estimatedHours = null;
-        t.estimatedBid = null;
-      });
-    }
-
-    return res.status(200).json({
-      success: true,
-      count: tasks.length,
-      tasks
-    });
+    const { stageFilter, stageId, projectId, search } = req.query || {};
+    const data = await unifiedReviewWorkflowService.getUnifiedReviewQueue({
+      stageFilter: stageFilter || 'all',
+      deptStageId: stageId || 'all',
+      projectId: projectId || 'all',
+      search: search || ''
+    }, req.user);
+    return res.status(200).json(data);
   } catch (err) {
+    if (err?.statusCode) {
+      return res.status(err.statusCode).json({ error: err.code || 'ERROR', message: err.message });
+    }
     console.error('[getReviewQueue] Error:', err);
     return res.status(500).json({ error: 'SERVER_ERROR', message: 'Failed to fetch review queue.', details: err.message });
   }
@@ -326,7 +411,7 @@ async function approveReview(req, res) {
 
       const assignRes = await assignReq.query(`
         SELECT ta.AssignmentID, ta.TaskID, ta.UserID, ta.StatusID AS AssignmentStatusID,
-               t.TaskCode, t.StatusID AS TaskStatusID
+               t.TaskCode, t.StatusID AS TaskStatusID, t.WorkflowStageID
         FROM TaskAssignment ta WITH (UPDLOCK, HOLDLOCK)
         INNER JOIN TaskMaster t ON ta.TaskID = t.TaskID
         WHERE ta.AssignmentID = @AssignmentId
@@ -339,6 +424,19 @@ async function approveReview(req, res) {
 
       const assignment = assignRes.recordset[0];
 
+      // Enforce department authorization for non-studio-management roles
+      const isStudioManagement = STUDIO_MANAGEMENT_ROLES.includes(req.user?.roleName);
+      if (!isStudioManagement) {
+        const leadDept = await getLeadDepartment(pool, req.user);
+        if (!leadDept || !leadDept.stageId || Number(leadDept.stageId) !== Number(assignment.WorkflowStageID)) {
+          await transaction.rollback();
+          return res.status(403).json({
+            error: 'FORBIDDEN',
+            message: `Forbidden: You can only approve reviews within your assigned department (${leadDept?.deptName || 'unassigned'}).`
+          });
+        }
+      }
+
       const statusIdNum = parseInt(assignment.AssignmentStatusID, 10);
       if (statusIdNum !== 3) {
         await transaction.rollback();
@@ -348,12 +446,16 @@ async function approveReview(req, res) {
         });
       }
 
-      // 2. Update TaskAssignment StatusID = 4 (Completed)
+      // 2. Update TaskAssignment StatusID = 4 (Completed) & WorkflowStatus = INTERNAL_APPROVE
       const updateAssignReq = new sql.Request(transaction);
       updateAssignReq.input('AssignmentId', sql.BigInt, assignmentId);
+      updateAssignReq.input('By', sql.BigInt, authUserId);
       await updateAssignReq.query(`
         UPDATE TaskAssignment
-        SET StatusID = 4
+        SET StatusID = 4,
+            WorkflowStatus = 'INTERNAL_APPROVE',
+            WorkflowUpdatedBy = @By,
+            WorkflowUpdatedAt = GETDATE()
         WHERE AssignmentID = @AssignmentId
       `);
 
@@ -373,41 +475,51 @@ async function approveReview(req, res) {
         WHERE TaskID = @TaskId AND UserID = @UserId AND EndTime IS NULL;
       `);
 
-      // 3. Try to update a pending TaskReview row
+      // 3. Try to update pending TaskReview for this exact AssignmentID (falling back to NULL AssignmentID only for legacy rows)
       const updateRevReq = new sql.Request(transaction);
       updateRevReq.input('TaskId', sql.BigInt, assignment.TaskID);
+      updateRevReq.input('AssignmentId', sql.BigInt, assignmentId);
       updateRevReq.input('ReviewerId', sql.BigInt, authUserId);
       updateRevReq.input('Rating', sql.Int, rating ? parseInt(rating, 10) : null);
       updateRevReq.input('Remarks', sql.VarChar(500), remarks || 'Approved');
 
       await updateRevReq.query(`
         UPDATE TaskReview
-        SET ReviewStatus = 'Approved', ReviewerID = @ReviewerId, ReviewDate = GETDATE(), Rating = @Rating, Remarks = @Remarks
+        SET ReviewStatus = 'Approved',
+            AssignmentID = ISNULL(AssignmentID, @AssignmentId),
+            ReviewStage = ISNULL(ReviewStage, 'SUPERVISOR'),
+            NewWorkflowStatus = 'INTERNAL_APPROVE',
+            ReviewerID = @ReviewerId,
+            ReviewDate = GETDATE(),
+            Rating = @Rating,
+            Remarks = @Remarks
         WHERE ReviewID = (
           SELECT TOP 1 ReviewID FROM TaskReview
           WHERE TaskID = @TaskId AND ReviewStatus = 'Submitted'
-          ORDER BY ReviewID ASC
+            AND (AssignmentID = @AssignmentId OR AssignmentID IS NULL)
+          ORDER BY CASE WHEN AssignmentID = @AssignmentId THEN 0 ELSE 1 END ASC, ReviewID ASC
         )
       `);
 
-      // 4. Update TaskMaster StatusID = 4 ONLY IF all active assignments are 4
-      const checkAllReq = new sql.Request(transaction);
-      checkAllReq.input('TaskId', sql.BigInt, assignment.TaskID);
-      const checkRes = await checkAllReq.query(`
-        SELECT COUNT(*) AS PendingCount
-        FROM TaskAssignment
-        WHERE TaskID = @TaskId AND StatusID != 4
+      // 3b. Mark open TaskRework rows for this artist as completed while preserving full history
+      const closeRewReq = new sql.Request(transaction);
+      closeRewReq.input('TaskId', sql.BigInt, assignment.TaskID);
+      closeRewReq.input('UserId', sql.BigInt, assignment.UserID);
+      await closeRewReq.query(`
+        UPDATE TaskRework
+        SET IsCompleted = 1,
+            ReworkEndTime = ISNULL(ReworkEndTime, GETDATE()),
+            StatusID = 4
+        WHERE TaskID = @TaskId
+          AND AssignedToUserID = @UserId
+          AND ISNULL(IsCompleted, 0) = 0
+          AND ISNULL(IsDeleted, 0) = 0;
       `);
 
-      if (checkRes.recordset[0].PendingCount === 0) {
-        const updateTaskReq = new sql.Request(transaction);
-        updateTaskReq.input('TaskId', sql.BigInt, assignment.TaskID);
-        await updateTaskReq.query(`
-          UPDATE TaskMaster
-          SET StatusID = 4
-          WHERE TaskID = @TaskId
-        `);
+      // 4. Synchronize TaskMaster StatusID via shared authoritative rule (4 only if ALL assignments are Completed)
+      const syncRes = await syncTaskMasterStatusInTx(transaction, assignment.TaskID, authUserId);
 
+      if (syncRes.allCompleted) {
         // Close any remaining open TimeLogs on this task as the entire task is now Completed
         const closeAllTaskLogsReq = new sql.Request(transaction);
         closeAllTaskLogsReq.input('TaskId', sql.BigInt, assignment.TaskID);
@@ -425,7 +537,7 @@ async function approveReview(req, res) {
       }
 
       // 5. Log History & Notify
-      await logTaskHistory(transaction, assignment.TaskID, assignment.TaskStatusID, 4, authUserId, remarks || 'Approved an artist assignment');
+      await logTaskHistory(transaction, assignment.TaskID, assignment.TaskStatusID, syncRes.newStatusId, authUserId, remarks || 'Approved an artist assignment');
       if (assignment.UserID) {
         await createNotification(transaction, assignment.UserID, 'TASK_APPROVED', 'Task Approved', `Your task assignment for ${assignment.TaskCode} was approved.`, assignment.TaskID);
       }
@@ -482,7 +594,7 @@ async function requestRework(req, res) {
 
       const assignRes = await assignReq.query(`
         SELECT ta.AssignmentID, ta.TaskID, ta.UserID, ta.AssignedBy, ta.StatusID AS AssignmentStatusID,
-               t.TaskCode, t.StatusID AS TaskStatusID
+               t.TaskCode, t.StatusID AS TaskStatusID, t.WorkflowStageID
         FROM TaskAssignment ta WITH (UPDLOCK, HOLDLOCK)
         INNER JOIN TaskMaster t ON ta.TaskID = t.TaskID
         WHERE ta.AssignmentID = @AssignmentId
@@ -496,6 +608,19 @@ async function requestRework(req, res) {
       const assignment = assignRes.recordset[0];
       const taskId = assignment.TaskID;
 
+      // Enforce department authorization for non-studio-management roles
+      const isStudioManagement = STUDIO_MANAGEMENT_ROLES.includes(req.user?.roleName);
+      if (!isStudioManagement) {
+        const leadDept = await getLeadDepartment(pool, req.user);
+        if (!leadDept || !leadDept.stageId || Number(leadDept.stageId) !== Number(assignment.WorkflowStageID)) {
+          await transaction.rollback();
+          return res.status(403).json({
+            error: 'FORBIDDEN',
+            message: `Forbidden: You can only request rework on tasks within your assigned department (${leadDept?.deptName || 'unassigned'}).`
+          });
+        }
+      }
+
       const statusIdNum = parseInt(assignment.AssignmentStatusID, 10);
       if (statusIdNum !== 3) {
         await transaction.rollback();
@@ -505,33 +630,66 @@ async function requestRework(req, res) {
         });
       }
 
-      // 2. Update TaskAssignment to Rework (5)
+      // 2. Update TaskAssignment to Rework (5) with explicit KB WorkflowStatus
+      const kbSource = ['QC Artist', 'Production Head'].includes(req.user?.roleName) ? 'SUPERVISOR' : 'LEAD';
+      const kbWf = kbSource === 'SUPERVISOR' ? 'SUP_KB' : 'LEAD_KB';
       const updateAssignReq = new sql.Request(transaction);
       updateAssignReq.input('AssignmentId', sql.BigInt, assignmentId);
+      updateAssignReq.input('KbWf', sql.VarChar(40), kbWf);
+      updateAssignReq.input('By', sql.BigInt, authUserId);
       await updateAssignReq.query(`
         UPDATE TaskAssignment
-        SET StatusID = 5
+        SET StatusID = 5,
+            WorkflowStatus = @KbWf,
+            WorkflowUpdatedBy = @By,
+            WorkflowUpdatedAt = GETDATE()
         WHERE AssignmentID = @AssignmentId
       `);
 
-      // 3. Try to update a pending TaskReview row to 'Rework'
+      // 3. Update pending TaskReview scoped to exact AssignmentID
       const updateRevReq = new sql.Request(transaction);
       updateRevReq.input('TaskId', sql.BigInt, taskId);
+      updateRevReq.input('AssignmentId', sql.BigInt, assignmentId);
       updateRevReq.input('ReviewerId', sql.BigInt, authUserId);
+      updateRevReq.input('RevStage', sql.VarChar(30), kbSource);
+      updateRevReq.input('KbWf', sql.VarChar(40), kbWf);
       updateRevReq.input('Remarks', sql.VarChar(500), reviewerRemarks || reason);
 
       const updateRevRes = await updateRevReq.query(`
         UPDATE TaskReview
-        SET ReviewStatus = 'Rework', ReviewerID = @ReviewerId, ReviewDate = GETDATE(), Remarks = @Remarks
+        SET ReviewStatus = 'Rework',
+            AssignmentID = ISNULL(AssignmentID, @AssignmentId),
+            ReviewStage = ISNULL(ReviewStage, @RevStage),
+            NewWorkflowStatus = @KbWf,
+            ReviewerID = @ReviewerId,
+            ReviewDate = GETDATE(),
+            Remarks = @Remarks
         OUTPUT INSERTED.ReviewID
         WHERE ReviewID = (
           SELECT TOP 1 ReviewID FROM TaskReview
           WHERE TaskID = @TaskId AND ReviewStatus = 'Submitted'
-          ORDER BY ReviewID ASC
+            AND (AssignmentID = @AssignmentId OR AssignmentID IS NULL)
+          ORDER BY CASE WHEN AssignmentID = @AssignmentId THEN 0 ELSE 1 END ASC, ReviewID ASC
         )
       `);
 
-      const updatedReviewId = updateRevRes.recordset && updateRevRes.recordset.length > 0 ? updateRevRes.recordset[0].ReviewID : null;
+      let updatedReviewId = updateRevRes.recordset && updateRevRes.recordset.length > 0 ? updateRevRes.recordset[0].ReviewID : null;
+
+      if (!updatedReviewId) {
+        const fallbackRevReq = new sql.Request(transaction);
+        fallbackRevReq.input('TaskId', sql.BigInt, taskId);
+        fallbackRevReq.input('AssignmentId', sql.BigInt, assignmentId);
+        fallbackRevReq.input('ReviewerId', sql.BigInt, authUserId);
+        fallbackRevReq.input('RevStage', sql.VarChar(30), kbSource);
+        fallbackRevReq.input('KbWf', sql.VarChar(40), kbWf);
+        fallbackRevReq.input('Remarks', sql.VarChar(500), reviewerRemarks || reason);
+        const fallbackRevRes = await fallbackRevReq.query(`
+          INSERT INTO TaskReview (TaskID, AssignmentID, ReviewerID, ReviewDate, ReviewStatus, ReviewStage, NewWorkflowStatus, Remarks)
+          OUTPUT INSERTED.ReviewID
+          VALUES (@TaskId, @AssignmentId, @ReviewerId, GETDATE(), 'Rework', @RevStage, @KbWf, @Remarks)
+        `);
+        updatedReviewId = fallbackRevRes.recordset?.[0]?.ReviewID || null;
+      }
 
       // 4. Calculate rework round & worked minutes for this specific user
       const roundReq = new sql.Request(transaction);
@@ -556,9 +714,12 @@ async function requestRework(req, res) {
       `);
       const totalWorkedMinutes = minsRes.recordset[0].TotalWorkedMinutes;
 
-      // 5. Insert TaskRework record
+      // 5. Insert TaskRework record with exact AssignmentID + ShotID + KBSource attribution
       const insertRewReq = new sql.Request(transaction);
       insertRewReq.input('TaskId', sql.BigInt, taskId);
+      insertRewReq.input('AssignmentId', sql.BigInt, assignmentId);
+      insertRewReq.input('KBSource', sql.VarChar(30), kbSource);
+      insertRewReq.input('KbWf', sql.VarChar(40), kbWf);
       insertRewReq.input('RequestedBy', sql.BigInt, authUserId);
       insertRewReq.input('Reason', sql.VarChar(500), reason.trim());
       insertRewReq.input('ReviewId', sql.BigInt, updatedReviewId);
@@ -573,7 +734,8 @@ async function requestRework(req, res) {
 
       const rewRes = await insertRewReq.query(`
         INSERT INTO TaskRework (
-          TaskID, RequestedBy, RequestedDate, Reason, StatusID, ReviewID,
+          TaskID, AssignmentID, ShotID, KBSource, PreviousStatus, NewStatus,
+          RequestedBy, RequestedDate, Reason, StatusID, ReviewID,
           AssignedToUserID, AssignedByUserID, ReworkRound,
           PreviousWorkedMinutes, AdditionalWorkedMinutes, TotalWorkedMinutes,
           ReviewerRemarks, ReworkStartTime, ReworkEndTime, IsCompleted,
@@ -581,7 +743,8 @@ async function requestRework(req, res) {
         )
         OUTPUT INSERTED.ReworkID
         VALUES (
-          @TaskId, @RequestedBy, GETDATE(), @Reason, 5, @ReviewId,
+          @TaskId, @AssignmentId, (SELECT ShotID FROM TaskMaster WHERE TaskID=@TaskId), @KBSource, 'LEAD_REVIEW', @KbWf,
+          @RequestedBy, GETDATE(), @Reason, 5, @ReviewId,
           @AssignedToUserID, @AssignedByUserID, @ReworkRound,
           @PreviousWorkedMinutes, @AdditionalWorkedMinutes, @TotalWorkedMinutes,
           @ReviewerRemarks, NULL, NULL, 0,
@@ -589,14 +752,8 @@ async function requestRework(req, res) {
         )
       `);
 
-      // 6. Update TaskMaster StatusID = 5 (Rework)
-      const updateTaskReq = new sql.Request(transaction);
-      updateTaskReq.input('TaskId', sql.BigInt, taskId);
-      await updateTaskReq.query(`
-        UPDATE TaskMaster
-        SET StatusID = 5
-        WHERE TaskID = @TaskId
-      `);
+      // 6. Synchronize TaskMaster StatusID (resolves to 5 Rework)
+      await syncTaskMasterStatusInTx(transaction, taskId, authUserId);
 
       // 7. Log History & Notify
       await logTaskHistory(transaction, taskId, assignment.TaskStatusID, 5, authUserId, reason.trim());
@@ -627,12 +784,53 @@ async function requestRework(req, res) {
   }
 }
 
+async function postWorkflowTransition(req, res) {
+  try {
+    const result = await unifiedReviewWorkflowService.performWorkflowTransition(req.body || {}, req.user);
+    return res.status(200).json(result);
+  } catch (err) {
+    if (err?.statusCode) {
+      return res.status(err.statusCode).json({ error: err.code || 'WORKFLOW_ERROR', message: err.message });
+    }
+    console.error('[postWorkflowTransition] Error:', err);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: 'Workflow transition failed.', details: err.message });
+  }
+}
+
+async function getInlineClients(req, res) {
+  try {
+    const data = await clientWorkflowService.listClients({ status: 'active' });
+    return res.status(200).json(data);
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message || 'Failed to load clients' });
+  }
+}
+
+async function postInlineClient(req, res) {
+  try {
+    const data = await clientWorkflowService.createClient(req.body || {}, parseInt(req.user.userId, 10));
+    return res.status(201).json(data);
+  } catch (err) {
+    if (err?.statusCode) {
+      return res.status(err.statusCode).json({ success: false, message: err.message });
+    }
+    return res.status(500).json({ success: false, message: err.message || 'Failed to create client' });
+  }
+}
+
 // Router routes under /api/reviews
-router.get('/queue', securedReviewer(getReviewQueue));
+router.get('/queue', securedAny(getReviewQueue));
+router.post('/workflow/transition', securedAny(postWorkflowTransition));
+router.get('/clients', authMiddleware(['Super Admin', 'Production Head', 'Project Manager'], getInlineClients));
+router.post('/clients', authMiddleware(['Super Admin', 'Production Head', 'Project Manager'], postInlineClient));
 router.post('/:reviewId/approve', securedReviewer(approveReview));
 router.post('/:reviewId/rework', securedReviewer(requestRework));
 
 module.exports = router;
 module.exports.submitTaskForReview = submitTaskForReview;
 module.exports.getTaskReviews = getTaskReviews;
+module.exports.getReviewQueue = getReviewQueue;
+module.exports.approveReview = approveReview;
+module.exports.requestRework = requestRework;
+module.exports.getLeadDepartment = getLeadDepartment;
 module.exports.securedAny = securedAny;

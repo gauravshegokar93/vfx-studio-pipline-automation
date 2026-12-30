@@ -1,4 +1,12 @@
 const { sql } = require('../config/db');
+const {
+  hasLeaveFeatureSchema,
+  getWeeklyOffConfig,
+  getPublishedHolidaysInRange,
+  buildHolidayHalfMap,
+  calculateEffectiveWorkingDays,
+  computeDeduplicatedApprovedLeaveDays
+} = require('../services/leaveHolidayService');
 
 const BID_HOURS = 8.0;
 const QUERY_TIMEOUT_MS = parseInt(process.env.REPORT_QUERY_TIMEOUT_MS || '30000', 10);
@@ -488,29 +496,7 @@ async function resolveResourceReportScope(pool, reqUser, requestedFilters = {}) 
   }
 
   if (isArtist) {
-    const ownUserId = Number(dbUser.UserId);
-    const ownDeptId = dbUser.HomeDepartmentId ? Number(dbUser.HomeDepartmentId) : null;
-    const ownStageId = dbUser.MappedStageId ? Number(dbUser.MappedStageId) : null;
-
-    if (requestedFilters.artistId && requestedFilters.artistId !== ownUserId) {
-      throw new ReportHttpError(403, 'FORBIDDEN', 'Forbidden: Artists may only access their own utilization records.');
-    }
-    if (requestedFilters.departmentId && ownDeptId && requestedFilters.departmentId !== ownDeptId) {
-      throw new ReportHttpError(403, 'FORBIDDEN', 'Forbidden: Artists cannot access reports for other departments.');
-    }
-    if (requestedFilters.stageId && ownStageId && requestedFilters.stageId !== ownStageId) {
-      throw new ReportHttpError(403, 'FORBIDDEN', 'Forbidden: Artists cannot access reports for other departments.');
-    }
-
-    return {
-      scopeLevel: 'self',
-      userId: ownUserId,
-      roleName,
-      departmentId: ownDeptId,
-      stageId: ownStageId,
-      artistId: ownUserId,
-      departmentName: dbUser.DepartmentName || 'Personal'
-    };
+    throw new ReportHttpError(403, 'FORBIDDEN', 'Forbidden: Artist accounts do not have permission to access Reports.');
   }
 
   // Fallback for any other custom role: require explicit reports.view permission
@@ -648,6 +634,12 @@ async function computeArtistAvailabilityMap(pool, { availStart, availEnd, depart
     ORDER BY d.DepartmentName ASC, u.FullName ASC
   `);
 
+  const leaveSchema = await hasLeaveFeatureSchema(pool);
+  const weeklyOff = await getWeeklyOffConfig(pool);
+  const holidays = await getPublishedHolidaysInRange(pool, availStart, availEnd);
+  const holidayHalfMap = buildHolidayHalfMap(holidays, availStart, availEnd, weeklyOff.weeklyOffSet);
+  const studioWorkingDays = calculateEffectiveWorkingDays(availStart, availEnd, holidayHalfMap, weeklyOff.weeklyOffSet);
+
   const leaveReq = createTimedRequest(pool);
   leaveReq.input('AvailStart', sql.Date, availStart);
   leaveReq.input('AvailEnd', sql.Date, availEnd);
@@ -658,6 +650,7 @@ async function computeArtistAvailabilityMap(pool, { availStart, availEnd, depart
       lr.LeaveId AS leaveId,
       lr.UserId AS userId,
       lr.LeaveType AS leaveType,
+      ${leaveSchema.hasDayPortion ? "ISNULL(lr.DayPortion, 'FULL_DAY')" : "'FULL_DAY'"} AS dayPortion,
       CONVERT(VARCHAR(10), lr.FromDate, 120) AS fromDate,
       CONVERT(VARCHAR(10), lr.ToDate, 120) AS toDate
     FROM LeaveRequest lr
@@ -677,27 +670,40 @@ async function computeArtistAvailabilityMap(pool, { availStart, availEnd, depart
 
   const artistMap = new Map();
   const deptAvailabilityMap = new Map();
-  const dateDeptLeaveMap = new Map(); // key: `${ymd}|${stageId || deptName}` -> distinct users count
+  const dateDeptLeaveMap = new Map(); // key: `${ymd}|${stageId || deptName}` -> leave days sum
 
   for (const emp of empRes.recordset || []) {
     const uid = Number(emp.userId);
     const joinYmd = normalizeDateYmd(emp.joiningDate);
     const effStart = joinYmd && joinYmd > availStart ? joinYmd : availStart;
 
-    const workingDays = effStart <= availEnd ? countWorkingDaysMonSat(effStart, availEnd) : 0;
+    const workingDays = effStart <= availEnd
+      ? calculateEffectiveWorkingDays(effStart, availEnd, holidayHalfMap, weeklyOff.weeklyOffSet)
+      : 0;
 
-    // Deduplicate overlapping approved leave dates for this user (Mon-Sat inside [effStart, availEnd])
+    // Deduplicate overlapping approved leave halves (working days inside [effStart, availEnd], excluding Published Studio Holidays)
+    let approvedLeaveDays = 0;
     const leaveDateSet = new Set();
+    const leaveDayWeightMap = new Map();
     if (effStart <= availEnd) {
-      for (const lv of leavesByUser.get(uid) || []) {
-        const f = normalizeDateYmd(lv.fromDate);
-        const t = normalizeDateYmd(lv.toDate);
-        if (f && t) addMonSatDatesInRange(leaveDateSet, f, t, effStart, availEnd);
+      const calc = computeDeduplicatedApprovedLeaveDays(
+        leavesByUser.get(uid) || [],
+        holidayHalfMap,
+        effStart,
+        availEnd,
+        weeklyOff.weeklyOffSet
+      );
+      approvedLeaveDays = calc.leaveDays;
+      for (const [lvYmd, slot] of calc.dayMap.entries()) {
+        const w = (slot.firstHalf ? 0.5 : 0) + (slot.secondHalf ? 0.5 : 0);
+        if (w > 0) {
+          leaveDateSet.add(lvYmd);
+          leaveDayWeightMap.set(lvYmd, w);
+        }
       }
     }
 
-    const approvedLeaveDays = leaveDateSet.size;
-    const netAvailabilityDays = Math.max(0, workingDays - approvedLeaveDays);
+    const netAvailabilityDays = Math.max(0, round2(workingDays - approvedLeaveDays));
     const dailyAvailabilityBid = round2(netAvailabilityDays * 1.0);
     const leadName = emp.reportingManagerName || emp.recentAssigningLeadName || null;
     const resolvedLeadId = emp.reportingManagerId
@@ -743,15 +749,17 @@ async function computeArtistAvailabilityMap(pool, { availStart, availEnd, depart
     dEntry.approvedLeaveDays += approvedLeaveDays;
     dEntry.dailyAvailabilityBid = round2(dEntry.dailyAvailabilityBid + dailyAvailabilityBid);
 
-    for (const lvYmd of leaveDateSet) {
+    for (const [lvYmd, weight] of leaveDayWeightMap.entries()) {
       const k = `${lvYmd}|${emp.stageId || emp.departmentName}`;
-      dateDeptLeaveMap.set(k, (dateDeptLeaveMap.get(k) || 0) + 1);
+      dateDeptLeaveMap.set(k, round2((dateDeptLeaveMap.get(k) || 0) + weight));
     }
   }
 
   return {
     availStart,
     availEnd,
+    studioWorkingDays,
+    weeklyOffDays: weeklyOff.weeklyOffDays,
     artistMap,
     deptAvailabilityMap,
     dateDeptLeaveMap

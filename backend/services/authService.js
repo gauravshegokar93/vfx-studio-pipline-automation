@@ -1,4 +1,5 @@
 const authRepository = require('../repositories/authRepository');
+const workStatusService = require('./workStatusService');
 
 // ==========================================
 // Logout
@@ -11,6 +12,8 @@ async function logout(userId, refreshToken) {
     } else {
         await authRepository.invalidateAllSessions(userId);
     }
+
+    await workStatusService.closeActiveWorkStatusOnLogout(userId);
 
     return {
         success: true,

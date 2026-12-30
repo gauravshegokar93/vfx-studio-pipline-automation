@@ -21,7 +21,7 @@ async function run() {
       headers: { Authorization: `Bearer ${token}` }
     });
     console.log("GET /api/users SUCCESS:", resUsers.status);
-    
+
     console.log("Testing /api/tasks with Team Lead token...");
     const resTasks = await axios.get('http://localhost:5000/api/tasks', {
       headers: { Authorization: `Bearer ${token}` }

@@ -9,7 +9,6 @@ const VALID_TYPES: ResourceReportType[] = [
   'resource-utilization',
   'artist-efficiency',
   'shot-utilization',
-  'date-utilization',
   'show-utilization',
   'batch-utilization',
 ];

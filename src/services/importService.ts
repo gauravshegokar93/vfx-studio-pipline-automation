@@ -1,15 +1,76 @@
 import { apiClient as api } from './apiClient';
 
+export type EffectiveImportStatus =
+    | 'STAGED'
+    | 'VALIDATION_FAILED'
+    | 'APPROVED'
+    | 'CANCELLED'
+    | 'TASKS_CREATED'
+    | 'PARTIALLY_CREATED'
+    | 'NEEDS_REVIEW';
+
+export interface CancellationAuditInfo {
+    cancelledBy?: number | null;
+    cancelledByName?: string | null;
+    cancelledAt?: string | null;
+    reason: string;
+}
+
+export interface LinkedTaskPreview {
+    taskId: number;
+    taskCode: string;
+    taskName: string;
+    stageName: string;
+    statusId: number;
+    assignmentCount: number;
+    loggedHours: number;
+    ownershipSource?: string;
+}
+
 export interface ImportBatch {
     ImportBatchID: number;
     BatchNo: string;
     BatchName: string;
+    SourceFileName?: string;
     ImportType: string;
+    ProjectID?: number | null;
     TotalRecords: number;
     SuccessRecords: number;
     FailedRecords: number;
     ImportStatus: string;
+    EffectiveStatus?: EffectiveImportStatus;
+    ExpectedTaskCount?: number;
+    CreatedTaskCount?: number;
+    UncreatedTaskCount?: number;
+    IsCancellable?: boolean;
+    RequiresManualReview?: boolean;
+    OwnershipReason?: string;
+    IsActive?: boolean;
     StartedOn: string;
+    ModifiedDate?: string | null;
+    Remarks?: string | null;
+    CancellationAudit?: CancellationAuditInfo | null;
+}
+
+export interface BatchCancellationPreview {
+    importBatchId: number;
+    batchNo: string;
+    fileName: string;
+    importStatus: string;
+    effectiveStatus: EffectiveImportStatus;
+    totalRows: number;
+    validRows: number;
+    invalidRows: number;
+    expectedTaskCount: number;
+    createdTaskCount: number;
+    uncreatedTaskCount: number;
+    isCancellable: boolean;
+    requiresManualReview: boolean;
+    ownershipMode: string;
+    ownershipReason: string;
+    blockReason?: string | null;
+    cancellationAudit?: CancellationAuditInfo | null;
+    linkedTasks?: LinkedTaskPreview[];
 }
 
 export interface ImportRow {
@@ -105,7 +166,15 @@ export const importService = {
     createTasks: async (batchId: number) => {
         const response = await api.post(`/import/batches/${batchId}/create-tasks`);
         return response.data;
+    },
+
+    getCancellationPreview: async (batchId: number): Promise<BatchCancellationPreview> => {
+        const response = await api.get(`/import/batches/${batchId}/cancellation-preview`);
+        return response.data.data;
+    },
+
+    cancelBatch: async (batchId: number, reason: string) => {
+        const response = await api.post(`/import/batches/${batchId}/cancel`, { reason });
+        return response.data;
     }
 };
-
-

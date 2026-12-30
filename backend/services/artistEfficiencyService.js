@@ -7,6 +7,7 @@ const {
   TIMELOG_HOURS_SQL,
   BREAK_IDLE_SECONDS_SQL,
   buildTrainingStatusObject,
+  countWorkingDaysMonSat,
   resolveAvailabilityWindow,
   computeArtistAvailabilityMap
 } = require('../utils/resourceReportHelper');
@@ -170,16 +171,22 @@ async function getArtistEfficiencyReport({ filters, scope, pagination, includeMo
     includeLeads: Boolean(filters.includeLeads)
   });
 
-  const metricsMap = await fetchArtistMetricsForWindow(pool, {
-    startDate: availStart,
-    endDate: availEnd,
-    hasDateFilter: true,
-    departmentId: effDeptId,
-    stageId: effStageId,
-    artistId: effArtistId,
-    leadId: filters.leadId,
-    projectId: filters.projectId
-  });
+    const metricsMap = await fetchArtistMetricsForWindow(pool, {
+      startDate: filters.hasDateFilter ? availStart : null,
+      endDate: filters.hasDateFilter ? availEnd : null,
+      hasDateFilter: Boolean(filters.hasDateFilter),
+      departmentId: effDeptId,
+      stageId: effStageId,
+      artistId: effArtistId,
+      leadId: filters.leadId,
+      projectId: filters.projectId
+    });
+
+  // LeaveRequest availability check
+  const leaveTableCheck = await createTimedRequest(pool).query(`
+    SELECT CASE WHEN OBJECT_ID('dbo.LeaveRequest', 'U') IS NOT NULL THEN 1 ELSE 0 END AS existsFlag
+  `);
+  const leaveTrackingAvailable = Boolean(leaveTableCheck.recordset?.[0]?.existsFlag);
 
   // Non-productive Break & Idle hours per user
   const breakIdleMap = new Map();
@@ -194,7 +201,7 @@ async function getArtistEfficiencyReport({ filters, scope, pagination, includeMo
         SUM(CASE WHEN ws.StatusType = 'BREAK' THEN ${BREAK_IDLE_SECONDS_SQL('ws')} ELSE 0 END) / 3600.0 AS breakHours,
         SUM(CASE WHEN ws.StatusType = 'IDLE' THEN ${BREAK_IDLE_SECONDS_SQL('ws')} ELSE 0 END) / 3600.0 AS idleHours
       FROM ArtistWorkStatusLog ws
-      WHERE ws.WorkDate BETWEEN @AvailStart AND @AvailEnd
+      WHERE ${filters.hasDateFilter ? 'ws.WorkDate BETWEEN @AvailStart AND @AvailEnd' : '1=1'}
         AND ws.StatusType IN ('BREAK', 'IDLE')
         ${effArtistId ? 'AND ws.UserID = @ArtistId' : ''}
       GROUP BY ws.UserID
@@ -249,12 +256,16 @@ async function getArtistEfficiencyReport({ filters, scope, pagination, includeMo
 
     const assignedBid = round2(m.assignedBid || 0);
     const utilizedBid = round2(m.utilizedBid || 0);
+    // Sum of Daily = MAX(0, Studio Working Days (Mon-Sat, excl. Sun) - Approved Leave Days (Mon-Sat))
+    const sumOfDaily = leaveTrackingAvailable ? round2(artist.netAvailabilityDays) : round2(artist.workingDays);
     const remainingBid = round2(assignedBid - utilizedBid);
     const earnedTargetBid = round2(m.earnedTargetBid || 0);
     const completedWorkUtilizedBid = round2(m.completedWorkUtilizedBid || 0);
 
     const capacityUtilizationPct = calcPctOrNull(utilizedBid, artist.dailyAvailabilityBid);
-    const efficiencyPct = calcPctOrNull(earnedTargetBid, completedWorkUtilizedBid);
+    // Efficiency = Utilized Bid / Assigned Bid * 100 (safe null when Assigned Bid == 0)
+    const efficiencyPct = calcPctOrNull(utilizedBid, assignedBid);
+    const completedEfficiencyPct = calcPctOrNull(earnedTargetBid, completedWorkUtilizedBid);
 
     const isOverUtilized = remainingBid < 0 || (capacityUtilizationPct !== null && capacityUtilizationPct > 100);
     const hasUnusedCapacity = artist.dailyAvailabilityBid > utilizedBid;
@@ -265,9 +276,8 @@ async function getArtistEfficiencyReport({ filters, scope, pagination, includeMo
       const pm = prevMap.get(artist.userId) || {};
       const pa = prevAvailMap.get(artist.userId);
       const prevUtil = round2(pm.utilizedBid || 0);
-      const prevEarned = round2(pm.earnedTargetBid || 0);
-      const prevCompUtil = round2(pm.completedWorkUtilizedBid || 0);
-      const prevEff = calcPctOrNull(prevEarned, prevCompUtil);
+      const prevAssign = round2(pm.assignedBid || 0);
+      const prevEff = calcPctOrNull(prevUtil, prevAssign);
       const prevCap = pa ? calcPctOrNull(prevUtil, pa.dailyAvailabilityBid) : null;
       previousMonth = {
         utilizedBid: prevUtil,
@@ -288,8 +298,9 @@ async function getArtistEfficiencyReport({ filters, scope, pagination, includeMo
       leadName: artist.leadName,
       leadSource: artist.leadSource,
       workingDays: artist.workingDays,
-      approvedLeaveDays: artist.approvedLeaveDays,
+      approvedLeaveDays: leaveTrackingAvailable ? artist.approvedLeaveDays : null,
       totalDailyAvailabilityBid: artist.dailyAvailabilityBid,
+      sumOfDaily,
       assignedBid,
       utilizedBid,
       remainingBid,
@@ -299,6 +310,7 @@ async function getArtistEfficiencyReport({ filters, scope, pagination, includeMo
       completedTasksCount: Number(m.completedTasksCount || 0),
       capacityUtilizationPct,
       efficiencyPct,
+      completedEfficiencyPct,
       unusedCapacityBid,
       isOverUtilized,
       hasUnusedCapacity,
@@ -318,6 +330,9 @@ async function getArtistEfficiencyReport({ filters, scope, pagination, includeMo
         String(r.leadName || '').toLowerCase().includes(needle)
     );
   }
+
+  // Sort alphabetically by Artist Name by default (matching Excel Pivot row order)
+  rows.sort((a, b) => a.artistName.localeCompare(b.artistName));
 
   // Department summary across ALL matching rows
   const deptSummaryMap = new Map();
@@ -356,15 +371,19 @@ async function getArtistEfficiencyReport({ filters, scope, pagination, includeMo
   const departmentSummaries = Array.from(deptSummaryMap.values()).map((ds) => {
     ds.remainingBid = round2(ds.assignedBid - ds.utilizedBid);
     ds.capacityUtilizationPct = calcPctOrNull(ds.utilizedBid, ds.totalDailyAvailabilityBid);
-    ds.efficiencyPct = calcPctOrNull(ds.earnedTargetBid, ds.completedWorkUtilizedBid);
+    ds.efficiencyPct = calcPctOrNull(ds.utilizedBid, ds.assignedBid);
     return ds;
   }).sort((a, b) => a.departmentName.localeCompare(b.departmentName));
 
   const grandAvail = round2(rows.reduce((s, r) => s + r.totalDailyAvailabilityBid, 0));
   const grandAssigned = round2(rows.reduce((s, r) => s + r.assignedBid, 0));
   const grandUtilized = round2(rows.reduce((s, r) => s + r.utilizedBid, 0));
+  const grandDaily = round2(rows.reduce((s, r) => s + r.sumOfDaily, 0));
   const grandEarned = round2(rows.reduce((s, r) => s + r.earnedTargetBid, 0));
   const grandCompUtil = round2(rows.reduce((s, r) => s + r.completedWorkUtilizedBid, 0));
+  const grandLeaves = leaveTrackingAvailable
+    ? rows.reduce((s, r) => s + Number(r.approvedLeaveDays || 0), 0)
+    : null;
 
   const { page, pageSize, offset } = pagination;
   const totalRecords = rows.length;
@@ -375,8 +394,10 @@ async function getArtistEfficiencyReport({ filters, scope, pagination, includeMo
     reportType: 'artist-efficiency',
     scope: scope.scopeLevel,
     rolePopulation: filters.includeLeads ? 'artists_and_leads' : 'artists_only',
+    leaveTrackingAvailable,
     window: {
       ...availWindow,
+      studioWorkingDays: avail.studioWorkingDays ?? countWorkingDaysMonSat(availStart, availEnd),
       month: filters.month,
       year: filters.year,
       previousMonth: prevWindow
@@ -391,15 +412,17 @@ async function getArtistEfficiencyReport({ filters, scope, pagination, includeMo
     grandTotal: {
       artistCount: rows.length,
       workingDays: rows.reduce((s, r) => s + r.workingDays, 0),
-      approvedLeaveDays: rows.reduce((s, r) => s + r.approvedLeaveDays, 0),
+      approvedLeaveDays: grandLeaves,
       totalDailyAvailabilityBid: grandAvail,
+      sumOfDaily: grandDaily,
       assignedBid: grandAssigned,
       utilizedBid: grandUtilized,
       remainingBid: round2(grandAssigned - grandUtilized),
       earnedTargetBid: grandEarned,
       completedWorkUtilizedBid: grandCompUtil,
       capacityUtilizationPct: calcPctOrNull(grandUtilized, grandAvail),
-      efficiencyPct: calcPctOrNull(grandEarned, grandCompUtil),
+      efficiencyPct: calcPctOrNull(grandUtilized, grandAssigned),
+      completedEfficiencyPct: calcPctOrNull(grandEarned, grandCompUtil),
       overUtilizedArtistsCount: rows.filter((r) => r.isOverUtilized).length,
       unusedCapacityArtistsCount: rows.filter((r) => r.hasUnusedCapacity).length,
       breakHours: round2(rows.reduce((s, r) => s + r.breakHours, 0)),

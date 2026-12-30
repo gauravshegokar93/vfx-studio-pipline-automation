@@ -234,3 +234,181 @@ export interface ShotStatusHistory {
   changedById: string;
   changedAt: string;
 }
+
+export type LeaveDayPortion = 'FULL_DAY' | 'FIRST_HALF' | 'SECOND_HALF';
+
+export interface LeaveRecord {
+  id: string;
+  userId: string;
+  supervisorId?: string | null;
+  userName: string;
+  employeeCode?: string | null;
+  roleName?: string | null;
+  departmentId?: string | null;
+  departmentName?: string | null;
+  type: string;
+  reason: string;
+  startDate: string;
+  endDate: string;
+  dayPortion: LeaveDayPortion;
+  dayPortionLabel: string;
+  totalDays: number;
+  attachmentName?: string | null;
+  hasAttachment?: boolean;
+  status: 'Pending' | 'Approved' | 'Rejected' | 'Cancelled';
+  remarks?: string | null;
+  approvedBy?: string | null;
+  approvedByName?: string | null;
+  approvedDate?: string | null;
+  rejectedBy?: string | null;
+  rejectedByName?: string | null;
+  rejectedDate?: string | null;
+  cancelledBy?: string | null;
+  cancelledByName?: string | null;
+  cancelledDate?: string | null;
+  createdDate?: string | null;
+  modifiedDate?: string | null;
+  canApprove?: boolean;
+  canReject?: boolean;
+  canCancel?: boolean;
+}
+
+export interface WeeklyOffPolicyRow {
+  dayOfWeek: number;
+  dayName: string;
+  isWeeklyOff: boolean;
+  policyLabel: string;
+  updatedDate?: string | null;
+}
+
+export interface WeeklyOffOccurrence {
+  date: string;
+  dayOfWeek: number;
+  dayName: string;
+  label: string;
+}
+
+export interface StudioHoliday {
+  id: string;
+  name: string;
+  holidayType?: string;
+  description?: string | null;
+  startDate: string;
+  endDate: string;
+  dayPortion: LeaveDayPortion;
+  dayPortionLabel: string;
+  holidayDays: number;
+  impactedEmployees?: number;
+  capacityImpactPersonDays?: number;
+  status: 'Draft' | 'Published' | 'Cancelled';
+  isUpcoming?: boolean;
+  publishedByName?: string | null;
+  publishedDate?: string | null;
+  cancelledByName?: string | null;
+  cancelledDate?: string | null;
+  cancelRemarks?: string | null;
+  createdByName?: string | null;
+  createdDate?: string | null;
+}
+
+export interface HolidayAuditEntry {
+  AuditId: number;
+  ActionType: string;
+  Remarks?: string | null;
+  OldValuesJson?: string | null;
+  NewValuesJson?: string | null;
+  CreatedDate: string;
+  ActorName?: string | null;
+}
+
+export interface AttendanceLeaveConflict {
+  id: string;
+  userId: string;
+  employeeName: string;
+  employeeCode?: string | null;
+  departmentName: string;
+  leaveId: string;
+  leaveType: string;
+  leaveRange: string;
+  conflictDate: string;
+  leavePortion: LeaveDayPortion;
+  leavePortionLabel: string;
+  activitySource: string;
+  activityReferenceId?: string | null;
+  loggedHours: number;
+  status: 'OPEN' | 'RESOLVED' | 'DISMISSED';
+  detectedDate: string;
+  resolvedByName?: string | null;
+  resolvedDate?: string | null;
+  resolutionRemarks?: string | null;
+}
+
+export interface LeaveDashboardResponse {
+  success: boolean;
+  todayDate: string;
+  todayHoliday: StudioHoliday | null;
+  upcomingHolidays: StudioHoliday[];
+  nextWeeklyOff?: WeeklyOffOccurrence | null;
+  weeklyOffDays?: number[];
+  weeklyOffPolicy?: WeeklyOffPolicyRow[];
+  holidayTypes?: string[];
+  onLeaveToday: Array<{
+    leaveId: string;
+    userId: string;
+    fullName: string;
+    employeeCode?: string | null;
+    departmentName: string;
+    leaveType: string;
+    dayPortion: LeaveDayPortion;
+    dayPortionLabel: string;
+    startDate: string;
+    endDate: string;
+    totalDays: number;
+  }>;
+  openConflictsCount: number;
+}
+
+export interface LeaveCalendarResponse {
+  success: boolean;
+  month: number;
+  year: number;
+  fullYear?: boolean;
+  startDate: string;
+  endDate: string;
+  weeklyOffDays?: number[];
+  weeklyOffPolicy?: WeeklyOffPolicyRow[];
+  leaves: LeaveRecord[];
+  holidays: StudioHoliday[];
+}
+
+export interface LeaveScopeInfo {
+  userId: string;
+  fullName: string;
+  employeeCode?: string | null;
+  roleName: string;
+  departmentId: string | null;
+  departmentName: string | null;
+  canApprove: boolean;
+  canViewAllDepartments: boolean;
+  canManageHolidays: boolean;
+  canResolveConflicts: boolean;
+}
+
+export interface WorkbenchLeaveCoverage {
+  leaveId: number;
+  leaveType: string;
+  dayPortion: LeaveDayPortion;
+  dayPortionLabel: string;
+  fromDate: string;
+  toDate: string;
+  isFullDay: boolean;
+}
+
+export interface WorkbenchHolidayNotice {
+  holidayId: number;
+  holidayName: string;
+  description?: string | null;
+  dayPortion: LeaveDayPortion;
+  dayPortionLabel: string;
+}
+
